@@ -1,5 +1,5 @@
 // BAZINGA service worker — makes the app open and run with no internet.
-const VERSION = 'bazinga-v51-free';
+const VERSION = 'bazinga-v52-free';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'manifest.webmanifest', 'favicon.ico',
   'js/bazinga.js',

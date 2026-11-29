@@ -234,8 +234,9 @@ function noCaptions() {
   try { ytPlayer.setOption('captions', 'track', {}); } catch { }
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) { comeBack(); return; }
+  if (!document.hidden) { lockScreenToIOS(false); comeBack(); return; }
   hiddenAt = Date.now(); leftAt = Date.now(); resumeTries = 0; wasAway = true;
+  lockScreenToIOS(true);
   saveNow(); // (the phone may close the app any moment now)
   audioMode('playback');
   // Leaving the browser / locking the phone: keep going
@@ -647,6 +648,27 @@ function setMediaSession(t) {
       artwork: t.artwork && !t.artwork.startsWith('data:') ? [{ src: t.artwork, sizes: '600x600', type: 'image/jpeg' }] : [{ src: logoSrc('icon-512'), sizes: '512x512', type: 'image/png' }]
     });
   } catch { }
+}
+// iPhone / iPad: once you leave the app, iOS freezes BAZINGA!'s code — so a ▶ Play pressed on the lock screen
+// or in Control Center must not be sent to BAZINGA! (it would go nowhere). While you're away, Play / Pause
+// are handed back to iOS, which then plays / pauses the YouTube video itself. Back in the app, BAZINGA!
+// takes them over again (and catches up with whatever you did on the lock screen).
+const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+let iosOwns = false;
+function lockScreenToIOS(away) {
+  if (!IOS || !('mediaSession' in navigator)) return;
+  const give = away && P.source === 'yt';
+  if (give === iosOwns) return;
+  iosOwns = give;
+  const ms = navigator.mediaSession, h = (k, fn) => { try { ms.setActionHandler(k, fn); } catch { } };
+  if (give) { h('play', null); h('pause', null); h('stop', null); }
+  else { h('play', play); h('pause', pause); h('stop', pause); syncFromYT(); }
+}
+// Back from the lock screen: the YouTube video may have been played / paused there — match it
+function syncFromYT() {
+  if (P.source !== 'yt' || !ytPlayer) return;
+  let st = -9; try { st = ytPlayer.getPlayerState(); } catch { }
+  if (st === 1 && !P.playing) { P.playing = true; P.loading = false; wantPlay = true; if (!tick) startTick(); changed(); }
 }
 function setupMediaSession() {
   if (!('mediaSession' in navigator)) return;

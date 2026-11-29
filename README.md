@@ -17,7 +17,7 @@ You can also just double-click `index.html` to try it on your computer — your 
 
 The readable source is in `src/`. After changing it, run `python3 build.py` to regenerate `js/bazinga.js` (the single file the app loads).
 
-To ship an update, edit the files and bump `VERSION` in `sw.js` (currently `bazinga-v51-free`) so phones fetch the new version.
+To ship an update, edit the files and bump `VERSION` in `sw.js` (currently `bazinga-v52-free`) so phones fetch the new version.
 
 ## Features
 
@@ -35,11 +35,14 @@ To ship an update, edit the files and bump `VERSION` in `sw.js` (currently `bazi
 - **Backups (auto-updating, on device)**: rolling snapshots after every change (last 5), plus on Chrome/Edge desktop a linked backup **file** that rewrites itself automatically. On every browser: one-tap download and restore of a backup file.
 
 
+### No-monetization edition (v1.9.3-free)
+This copy has **no tips, donations or anything to buy**: the Support page, the ☕ button in the top bar, the sidebar and footer coffee links, the Settings support card, the "Do you love BAZINGA!?" coffee pop-up and the "Help BAZINGA! get to Phase 2" pop-up are all removed, along with the Buy Me a Coffee QR image and its mention in the privacy policy. Old `#/support` links just open Home. Everything else is the same as v1.9.3. The only pop-up left is the occasional "Add to Home Screen" tip.
+
+### New in v1.9.3
+- **iPhone / iPad: ▶ Play on the lock screen now reaches the song.** iOS freezes a Home Screen app's code once you leave it, so the lock screen's Play was being sent to BAZINGA! and went nowhere. While you're away, Play / Pause are now handed to iOS, which plays and pauses the YouTube video itself; back in the app, BAZINGA! takes them over again and catches up with what you did there.
+
 ### New in v1.9.2
 - **Listening after you leave the app (lock screen / Control Center Play)**: phones pause YouTube songs when the screen locks or you switch apps. Pressing **▶ Play** on the lock screen, in Control Center (iPhone) or in the notification shade (Android) now reliably carries on: the controls always show the real state. Before, they could keep showing *Pause* after the phone had stopped the music, so tapping did nothing useful. When a song ends while you're away and the next one can't start by itself, the controls show that next song with Play, ready for one tap. Settings → Playback and Help explain it, including Android's Brave browser **Background play** setting.
-
-### No-monetization edition (v1.9.2-free)
-This copy has **no tips, donations or anything to buy**: the Support page, the ☕ button in the top bar, the sidebar and footer coffee links, the Settings support card, the "Do you love BAZINGA!?" coffee pop-up and the "Help BAZINGA! get to Phase 2" pop-up are all removed, along with the Buy Me a Coffee QR image and its mention in the privacy policy. Old `#/support` links just open Home. Everything else is the same as v1.9.2. The only pop-up left is the occasional "Add to Home Screen" tip.
 
 ### New in v1.9.1
 - **Sharing gives one short link** (and its QR code): no more Link / Short link choice. The link is about 60 characters and works for **12 hours**, now for every size of playlist: big ones go up as several small encrypted pieces instead of a 3-hour file. Opened in time, the playlist can be saved for good. Only if the relay can't be reached does Share fall back to the longer link (which never expires), so sharing always works.
