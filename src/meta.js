@@ -90,11 +90,14 @@ async function call(path, params, { bg = false, ttl = DAY } = {}) {
 
 // ---------- Deezer (covers + artist photos; generous limits, still spaced politely) ----------
 let dzLast = 0;
-async function deezer(path, params, ttl = 7 * DAY) {
+async function deezer(path, params, ttl = 7 * DAY, urgent = false) {
   const url = `https://api.deezer.com/${path}?${new URLSearchParams({ ...params, output: 'jsonp' })}`;
   return cached('dz:' + url, ttl, async () => {
-    const wait = dzLast + 150 - Date.now(); dzLast = Math.max(Date.now(), dzLast + 150);
-    if (wait > 0) await sleep(wait);
+    // Background lookups are paced; something you're looking at right now skips the line.
+    if (!urgent) {
+      const wait = dzLast + 150 - Date.now(); dzLast = Math.max(Date.now(), dzLast + 150);
+      if (wait > 0) await sleep(wait);
+    }
     const d = await jsonp(url, 8000);
     if (d?.error) throw new Error(d.error.message || 'Deezer error');
     return d?.data || [];
@@ -113,11 +116,33 @@ function songFromDeezer(r) {
 export async function deezerSearchSongs(q, limit = 20) { return (await deezer('search', { q, limit }, DAY)).filter(r => r.type === 'track' || r.title).map(songFromDeezer); }
 export async function deezerSearchArtists(q, limit = 8) { return (await deezer('search/artist', { q, limit }, DAY)).map(a => ({ name: a.name, itunesArtistId: null, genre: '', picture: a.picture_xl || a.picture_big || '' })); }
 export async function deezerArtistTop(name, limit = 10) {
-  const res = await deezer('search/artist', { q: mainArtist(name), limit: 5 }, 14 * DAY);
+  const res = await deezer('search/artist', { q: mainArtist(name), limit: 5 }, 14 * DAY, true);
   const k = norm(mainArtist(name));
   const a = res.find(r => norm(r.name) === k) || res[0];
   if (!a) return [];
-  return (await deezer(`artist/${a.id}/top`, { limit }, DAY)).map(songFromDeezer);
+  return (await deezer(`artist/${a.id}/top`, { limit }, DAY, true)).map(songFromDeezer);
+}
+// ---------- BAZINGA! mix helpers (Deezer: fast, no key) ----------
+// Deezer's own genre list, matched to BAZINGA!'s broad genres by name
+const DZ_GENRE = { 'Hip-Hop/Rap': /rap|hip/i, 'R&B': /r&b|rnb/i, Soul: /soul|funk/i, Afrobeats: /africa/i, Latin: /latin/i, Reggae: /reggae/i, Pop: /^pop$/i,
+  Rock: /^rock$/i, Electronic: /electro|dance/i, Country: /country/i, Jazz: /jazz/i, Blues: /blues/i, Classical: /classical/i, Metal: /metal/i,
+  Folk: /folk/i, Gospel: /christ|gospel/i, 'K-Pop': /asia|k-?pop/i, Soundtrack: /film|game/i, Kids: /kid/i, World: /world|arab|indian|brazil/i };
+export async function deezerGenreId(name) {
+  const re = DZ_GENRE[name]; if (!re) return null;
+  const list = await deezer('genre', {}, 30 * DAY, true).catch(() => []);
+  return list.find(g => g.id && re.test(g.name))?.id ?? null;
+}
+// Top songs in a genre right now
+export async function deezerGenreTop(name, limit = 40) {
+  const id = await deezerGenreId(name); if (id == null) return [];
+  return (await deezer(`chart/${id}/tracks`, { limit }, DAY, true).catch(() => [])).map(songFromDeezer);
+}
+// Most popular artists in a genre (for the "pick your favourites" prompt)
+export async function deezerGenreArtists(name, limit = 10) {
+  const id = await deezerGenreId(name); if (id == null) return [];
+  let res = await deezer(`chart/${id}/artists`, { limit }, 3 * DAY, true).catch(() => []);
+  if (!res.length) res = await deezer(`genre/${id}/artists`, {}, 3 * DAY, true).catch(() => []);
+  return res.slice(0, limit).map(a => ({ name: a.name, picture: a.picture_xl || a.picture_big || a.picture_medium || '' }));
 }
 export async function deezerCover(t) {
   const q = `artist:"${mainArtist(t.artist)}" track:"${String(t.title).replace(/\s*[\(\[].*?[\)\]]/g, '')}"`;
@@ -127,15 +152,24 @@ export async function deezerCover(t) {
   const hit = res.find(r => norm(r.artist?.name).includes(na) || na.includes(norm(r.artist?.name))) || null;
   return hit ? { artwork: hit.album?.cover_xl || hit.album?.cover_big || '', album: hit.album?.title || '', durationMs: (hit.duration || 0) * 1000 } : null;
 }
+// Artist photos: remembered on the device (instant on every later visit), looked up from Deezer once.
 const picMem = new Map();
-export async function artistPicture(name) {
+let picStore = {};
+try { picStore = JSON.parse(localStorage.getItem('bz_apic') || '{}') || {}; } catch { }
+const savePics = (() => { let t; return () => { clearTimeout(t); t = setTimeout(() => { try { localStorage.setItem('bz_apic', JSON.stringify(picStore)); } catch { } }, 800); }; })();
+// Known photo for this artist right now (no waiting), or '' / undefined if not looked up yet
+export function artistPictureNow(name) { const k = norm(name); return k ? picStore[k] : ''; }
+export async function artistPicture(name, urgent = false) {
   const k = norm(name); if (!k) return '';
+  if (typeof picStore[k] === 'string' && picStore[k]) return picStore[k];
   if (picMem.has(k)) return picMem.get(k);
-  const p = deezer('search/artist', { q: mainArtist(name), limit: 3 }, 14 * DAY).then(res => {
+  const p = deezer('search/artist', { q: mainArtist(name), limit: 3 }, 14 * DAY, urgent).then(res => {
     const a = res.find(r => norm(r.name) === k) || res[0];
-    const pic = a?.picture_xl || a?.picture_big || '';
-    return /\/artist\/\/|images\/artist\/?$/.test(pic) ? '' : pic; // Deezer's blank placeholder
-  }).catch(() => '');
+    let pic = a?.picture_xl || a?.picture_big || '';
+    if (/\/artist\/\/|images\/artist\/?$/.test(pic)) pic = ''; // Deezer's blank placeholder
+    if (pic) { picStore[k] = pic; savePics(); }
+    return pic;
+  }).catch(() => { picMem.delete(k); return ''; });
   picMem.set(k, p);
   return p;
 }
@@ -201,7 +235,7 @@ export async function albumTracks(itunesAlbumId) {
 export async function artistAlbums(itunesArtistId, o) {
   const res = await call('lookup', { id: itunesArtistId, entity: 'album', limit: 200 }, { ttl: 3 * DAY, ...o });
   const seen = new Set();
-  return res.filter(r => r.wrapperType === 'collection' && r.collectionType === 'Album').map(albumFromItunes)
+  return res.filter(r => r.wrapperType === 'collection' && r.collectionType === 'Album').map((r, i) => ({ ...albumFromItunes(r), rank: i })) // rank = Apple's own order (roughly most popular first)
     .filter(a => { const k = norm(a.title); if (seen.has(k)) return false; seen.add(k); return true; })
     .sort((a, b) => (b.releaseDate || '').localeCompare(a.releaseDate || ''));
 }

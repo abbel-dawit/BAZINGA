@@ -29,6 +29,20 @@ const pool = new Map(); // base -> {kind, ok, fail, ms, badUntil, last, busy}
 function addServer(kind, base) { if (!pool.has(base)) pool.set(base, { kind, ok: 0, fail: 0, ms: 2500, badUntil: 0, last: 0, busy: 0 }); }
 FALLBACK_INVIDIOUS.forEach(b => addServer('inv', b));
 FALLBACK_PIPED.forEach(b => addServer('piped', b));
+// Remember which servers were fast (and which were down) between visits, so the very first song
+// of a session goes straight to a server that works instead of waiting on dead ones.
+try {
+  const saved = JSON.parse(localStorage.getItem('bz_yt_pool') || '{}');
+  for (const [b, v] of Object.entries(saved)) { addServer(v.kind || 'inv', b); Object.assign(pool.get(b), { ok: v.ok || 0, fail: v.fail || 0, ms: v.ms || 2500, badUntil: v.badUntil || 0 }); }
+} catch { }
+let poolSaveT = 0;
+function savePool() {
+  clearTimeout(poolSaveT);
+  poolSaveT = setTimeout(() => {
+    const o = {}; for (const [b, v] of pool) if (v.ok || v.fail) o[b] = { kind: v.kind, ok: Math.min(v.ok, 50), fail: v.fail, ms: Math.round(v.ms), badUntil: v.badUntil };
+    try { localStorage.setItem('bz_yt_pool', JSON.stringify(o)); } catch { }
+  }, 1000);
+}
 
 async function fetchJSON(url, ms = 7000) {
   const ctl = new AbortController();
@@ -70,8 +84,9 @@ function record(base, ok, ms, rate) {
   const s = pool.get(base); if (!s) return;
   if (ok) { s.ok++; s.fail = Math.max(0, s.fail - 1); s.ms = s.ms * 0.6 + ms * 0.4; }
   else { s.fail++; if (rate || s.fail >= 2) s.badUntil = Date.now() + 10 * 60e3; }
+  savePool();
 }
-async function hit(base, q) {
+async function hit(base, q, ms = 7000) {
   const s = pool.get(base);
   const wait = s.last + MIN_GAP - Date.now();
   s.last = Math.max(Date.now(), s.last + MIN_GAP);
@@ -79,7 +94,7 @@ async function hit(base, q) {
   s.busy++;
   const t0 = performance.now();
   try {
-    const r = s.kind === 'inv' ? await searchInvidious(base, q) : await searchPiped(base, q);
+    const r = s.kind === 'inv' ? await searchInvidious(base, q, ms) : await searchPiped(base, q, ms);
     record(base, true, performance.now() - t0);
     return r;
   } catch (e) { record(base, false, 0, e.rate); throw e; }
@@ -87,23 +102,115 @@ async function hit(base, q) {
 }
 
 // Normalised result: {id, title, author, seconds, views}
+const isoSecs = d => { const m = /PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/.exec(d || ''); return m ? (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0) : 0; };
 async function searchViaKey(q, key = settings.ytKey) {
   const u = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=12&q=${encodeURIComponent(q)}&key=${encodeURIComponent(key)}`;
   const d = await fetchJSON(u);
-  return (d.items || []).map(i => ({ id: i.id.videoId, title: decodeEntities(i.snippet.title), author: i.snippet.channelTitle, seconds: 0 }));
+  const out = (d.items || []).map(i => ({ id: i.id.videoId, title: decodeEntities(i.snippet.title), author: i.snippet.channelTitle, seconds: 0, views: 0 }));
+  // views + length for all of them in one cheap call, so "most played" and length checks work with a key too
+  if (out.length) try {
+    const v = await fetchJSON(`https://www.googleapis.com/youtube/v3/videos?part=statistics,contentDetails&id=${out.map(r => r.id).join(',')}&key=${encodeURIComponent(key)}`, 5000);
+    const by = new Map((v.items || []).map(i => [i.id, i]));
+    for (const r of out) { const i = by.get(r.id); if (i) { r.views = +i.statistics?.viewCount || 0; r.seconds = isoSecs(i.contentDetails?.duration); } }
+  } catch { }
+  return out;
 }
-async function searchInvidious(base, q) {
-  const d = await fetchJSON(`${base}/api/v1/search?type=video&q=${encodeURIComponent(q)}&fields=type,videoId,title,author,lengthSeconds,viewCount`);
+async function searchInvidious(base, q, ms) {
+  const d = await fetchJSON(`${base}/api/v1/search?type=video&q=${encodeURIComponent(q)}&fields=type,videoId,title,author,lengthSeconds,viewCount`, ms);
   return d.filter(v => v.type === 'video').map(v => ({ id: v.videoId, title: v.title, author: v.author, seconds: v.lengthSeconds || 0, views: v.viewCount || 0 }));
 }
-async function searchPiped(base, q) {
-  const d = await fetchJSON(`${base}/search?filter=videos&q=${encodeURIComponent(q)}`);
+async function searchPiped(base, q, ms) {
+  const d = await fetchJSON(`${base}/search?filter=videos&q=${encodeURIComponent(q)}`, ms);
   return (d.items || []).filter(v => v.url?.includes('watch')).map(v => ({
     id: new URL(v.url, 'https://x.y').searchParams.get('v'), title: v.title, author: (v.uploaderName || '').replace(/\s*-\s*Topic$/, ' - Topic'), seconds: v.duration || 0, views: v.views || 0
   }));
 }
+// Another keyless route that doesn't depend on the Invidious/Piped servers (which some networks —
+// e.g. Safari's iCloud Private Relay — get blocked by): read YouTube's own results page through a
+// free public CORS relay, and take the video list out of it. Several relays race; first answer wins.
+const PROXIES = [
+  u => 'https://corsproxy.io/?url=' + encodeURIComponent(u),
+  u => 'https://api.allorigins.win/raw?url=' + encodeURIComponent(u),
+  u => 'https://api.codetabs.com/v1/proxy/?quest=' + encodeURIComponent(u)
+];
+const proxyBad = new Map(); // index -> rested until
+const secs = t => String(t || '').split(':').reduce((a, b) => a * 60 + (+b || 0), 0);
+function videosFromYtData(data) {
+  const out = [], seen = new Set();
+  const walk = o => {
+    if (!o || typeof o !== 'object' || out.length >= 25) return;
+    if (Array.isArray(o)) { for (const x of o) walk(x); return; }
+    const v = o.videoRenderer;
+    if (v?.videoId && !seen.has(v.videoId)) {
+      seen.add(v.videoId);
+      out.push({
+        id: v.videoId,
+        title: (v.title?.runs || []).map(r => r.text).join('') || v.title?.simpleText || '',
+        author: (v.ownerText?.runs || v.longBylineText?.runs || [])[0]?.text || '',
+        seconds: secs(v.lengthText?.simpleText),
+        views: +String(v.viewCountText?.simpleText || '').replace(/\D/g, '') || 0
+      });
+      return;
+    }
+    for (const k in o) walk(o[k]);
+  };
+  walk(data);
+  return out;
+}
+export async function proxySearch(q, ms = 8000) {
+  const url = 'https://www.youtube.com/results?hl=en&gl=US&search_query=' + encodeURIComponent(q) + '&sp=EgIQAQ%253D%253D';
+  const now = Date.now();
+  const tries = PROXIES.map((mk, i) => (async () => {
+    if ((proxyBad.get(i) || 0) > now) throw new Error('rested');
+    const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms);
+    try {
+      const r = await fetch(mk(url), { signal: ctl.signal });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const html = await r.text();
+      const m = html.match(/ytInitialData\s*=\s*(\{.+?\})\s*;\s*<\/script>/s);
+      if (!m) throw new Error('no data');
+      const list = videosFromYtData(JSON.parse(m[1]));
+      if (!list.length) throw new Error('empty');
+      return list;
+    } catch (e) { proxyBad.set(i, Date.now() + 5 * 60e3); throw e; }
+    finally { clearTimeout(t); }
+  })());
+  return Promise.any(tries).catch(() => { throw new Error('proxy search failed'); });
+}
 function decodeEntities(s) { const t = document.createElement('textarea'); t.innerHTML = s; return t.value; }
 
+// Fast path for a song you just tapped: ask the best server, and if it hasn't answered within a
+// moment, ask the next one too (and so on) — the first good answer wins. A slow or dead server
+// never holds the music up. The app's backup key joins in only if the free servers are all slow.
+function raceSearch(q, order) {
+  return new Promise((resolve, reject) => {
+    let i = 0, pending = 0, done = false, timer = 0, keyTimer = 0, proxyTimer = 0, proxyDone = false;
+    const win = r => { done = true; clearTimeout(timer); clearTimeout(keyTimer); clearTimeout(proxyTimer); resolve(r); };
+    const giveUp = () => { if (!done && !pending && i >= order.length && proxyDone) { done = true; clearTimeout(keyTimer); reject(new Error('none')); } };
+    // If the free servers haven't answered quickly (or all look down), YouTube's own page joins the race
+    const anyGood = order.slice(0, 3).some(b => { const st = pool.get(b); return st && st.ok && st.fail < 2; });
+    proxyTimer = setTimeout(() => {
+      if (done) return; pending++;
+      proxySearch(q).then(r => { pending--; proxyDone = true; if (!done && r.length) win(r); else giveUp(); }, () => { pending--; proxyDone = true; giveUp(); });
+    }, anyGood ? 2200 : 300);
+    const launch = () => {
+      clearTimeout(timer);
+      if (done) return;
+      if (i >= order.length) { giveUp(); return; }
+      const base = order[i++], st = pool.get(base); pending++;
+      hit(base, q, 5000).then(r => { pending--; if (done) return; if (r.length) win(r); else launch(); }, () => { pending--; if (!done) launch(); });
+      const known = st && st.ok && st.ms < 2500;
+      timer = setTimeout(launch, known ? Math.max(700, Math.min(1600, st.ms * 1.6)) : 650);
+    };
+    launch();
+    if (settings.ownerKey && settings.ownerKey !== settings.ytKey) {
+      keyTimer = setTimeout(() => { if (done) return; pending++; searchViaKey(q, settings.ownerKey).then(r => { pending--; if (!done && r.length) win(r); else if (!done) launch(); }, () => { pending--; if (!done) launch(); }); }, 3000);
+    }
+  });
+}
+
+// Short on purpose: the app shows it with a "Try Again!" button and a "Fix issue" link to Settings → YouTube matching
+export const YT_UNREACHABLE = 'Couldn\'t reach YouTube search right now.';
 const qCache = new Map();
 // preferFree: try free servers before spending API-key quota (used by the Search page while typing)
 export async function rawSearch(q, { preferFree = false, prefer = null } = {}) {
@@ -118,14 +225,16 @@ export async function rawSearch(q, { preferFree = false, prefer = null } = {}) {
     if (settings.customInstance) { const b = settings.customInstance.replace(/\/$/, ''); addServer('inv', b); order.push(b); }
     if (prefer) order.push(prefer);
     for (const b of rankServers()) if (!order.includes(b)) order.push(b);
-    for (const base of order.slice(0, 7)) {
+    if (!prefer) { try { return await raceSearch(q, order.slice(0, 12)); } catch { } }
+    else for (const base of order.slice(0, 7)) {
       if (tried.has(base)) continue; tried.add(base);
       try { const r = await hit(base, q); if (r.length) return r; } catch { }
     }
+    if (prefer) { try { return await proxySearch(q); } catch { } }
     // Free servers all failed: fall back to your key if we skipped it, then the app's backup key
     if (settings.ytKey && preferFree) { try { return await searchViaKey(q); } catch { } }
     if (settings.ownerKey && settings.ownerKey !== settings.ytKey) { try { return await searchViaKey(q, settings.ownerKey); } catch (e) { console.warn('backup key search failed', e); } }
-    throw new Error('Couldn\'t reach YouTube search right now — try again in a moment, or add a free YouTube API key in Settings → YouTube matching.');
+    throw new Error(YT_UNREACHABLE);
   })();
   qCache.set(key, p);
   p.catch(() => qCache.delete(key));
@@ -133,6 +242,18 @@ export async function rawSearch(q, { preferFree = false, prefer = null } = {}) {
   return p;
 }
 
+// Previews, snippets and teasers (often uploaded before a release, or as Shorts) aren't the full song
+const PREVIEW = /(\b(preview|snippet|teaser|trailer|sneak ?peek|shorts|30 ?sec(ond)?s?|coming soon|unreleased|leak(ed)?)\b|#shorts?\b)/;
+export function isPreview(r, t) {
+  const raw = String(r.title || '').toLowerCase(), song = String(t?.title || '').toLowerCase();
+  if (PREVIEW.test(raw) && !PREVIEW.test(song)) return true;
+  const full = t?.durationMs ? t.durationMs / 1000 : 0;
+  if (r.seconds) {
+    if (full > 90 && r.seconds < full * 0.72) return true; // much shorter than the real song
+    if (!full && r.seconds < 70) return true;               // a minute or less: almost always a preview/short
+  }
+  return false;
+}
 // Score a result for "video" (official music video) or "audio" (Topic channel / official audio)
 function score(r, t, mode) {
   const title = norm(r.title), author = String(r.author || '').toLowerCase();
@@ -160,49 +281,181 @@ function score(r, t, mode) {
     if (diff < 5) s += 3; else if (diff > 90 && mode === 'audio') s -= 3;
   }
   if (r.seconds > 1200) s -= 5;
+  if (isPreview(r, t)) s -= 14; // never pick a preview when the full song is there
   if (r.views > 1e6) s += 1;
   return s;
 }
-function pick(list, t, mode, notId) {
+// Loose fallback (the older scoring): used only when no result passes the strict rules below
+function pickLoose(list, t, mode, notId) {
   const b = list.filter(r => r.id !== notId).map(r => [score(r, t, mode), r]).sort((a, b) => b[0] - a[0])[0];
   return b && b[0] >= 8 ? b[1] : null;
+}
+
+// ---------- Strict matching ----------
+// 1. The artist's own upload first: their channel, their "Artist - Topic" profile, or their VEVO.
+// 2. Otherwise the most-played upload whose title is exactly this song (by this artist).
+// 3. Audio: if no audio upload matches, the music video is used for audio too.
+export const MATCH_V = 2; // bump when these rules change, so older matches get quietly re-checked
+const FILLER = new Set(['official', 'video', 'music', 'audio', 'lyric', 'lyrics', 'visualizer', 'visualiser', 'hd', 'hq', '4k', 'mv', 'm', 'v', 'explicit', 'clean', 'topic', 'vevo', 'and', 'x', 'vs', 'ft', 'feat', 'featuring', 'with', 'prod', 'by', 'the', 'new', 'song', 'full', 'track', 'single', 'remastered', 'remaster', 'premiere', 'color', 'coded', 'eng', 'sub', 'subs', 'lyricvideo', 'officialvideo']);
+const NOISE_BR = /[\(\[\{【][^\)\]\}】]*[\)\]\}】]/g;
+const BAD_VARIANT = /\b(cover|karaoke|instrumental|reaction|react|8d|slowed|sped ?up|nightcore|reverb|remix|live|acoustic|extended|1 ?hour|loop|piano version|tutorial|lesson|fan ?made|mashup|dance practice|choreography|bass boosted|a ?cappella|acapella|unplugged|demo|rehearsal)\b/;
+const songCore = t => norm(String(t.title || '').replace(/\s*[\(\[](feat|ft|with)[^\)\]]*[\)\]]/i, '').replace(/\s+(feat|ft)\.?\s.*$/i, ''));
+const artistNames = t => [...new Set([mainArtist(t.artist), ...(t.artists || [])].map(norm).filter(Boolean))];
+const tokens = s => s.split(' ').filter(Boolean);
+const squash = s => s.replace(/ /g, '');
+const isTopic = r => /\s-\stopic$/i.test(String(r.author || ''));
+// The channel name, minus the bits that aren't the artist ("- Topic", "VEVO", "Official", "Music"…)
+const channelCore = r => norm(String(r.author || '').replace(/\s*-\s*topic$/i, '').replace(/vevo$/i, '').replace(/\b(official|music|tv|channel|records?|hq)\b/gi, ''));
+// From the artist's own channel / Topic profile / VEVO?
+export function fromArtist(r, t) {
+  const c = squash(channelCore(r)); if (!c) return false;
+  return artistNames(t).some(a => { const s = squash(a); return s && (c === s || (s.length >= 4 && (c === s + 'official' || c === 'the' + s || c === s + 'music'))); });
+}
+// The result's title is this song and nothing else (once artist names, "Official Video" etc. are set aside)
+// Plain words, for comparing titles (keeps everything norm() would strip, like "(Live)" or "- Remix")
+const plain = x => String(x ?? '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/&/g, ' and ').replace(/['’‘`´]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+// Set aside brackets/segments that only say "Official Video", "feat. X", "Remastered 2011"…;
+// anything else, like "(Taylor's Version)" or "(Sped Up)", stays part of the title
+function cleanTitle(title, noise) {
+  let raw = String(title || '').replace(NOISE_BR, m => {
+    const inner = plain(m);
+    return !inner || /^(feat|ft|featuring|with|prod|from)\b/.test(inner) || tokens(inner).every(noise) ? ' ' : ' ' + m.slice(1, -1) + ' ';
+  });
+  raw = raw.replace(/[|｜].*$/, ' ').split(/\s[-–—]\s/).map(seg => seg.replace(/\s+(feat|ft|featuring)\.?\s.*$/i, ' ')).filter(seg => !tokens(plain(seg)).every(noise) || !plain(seg)).join(' ');
+  return tokens(plain(raw));
+}
+const fillerOnly = w => FILLER.has(w) || /^\d{4}$/.test(w);
+// The result's title is this song and nothing else (apart from artist names, "Official Video" etc.)
+export function titleMatches(r, t) {
+  const song = cleanTitle(t.title, w => fillerOnly(w) && !['the', 'and', 'x', 'new', 'song', 'music', 'track', 'with', 'by', 'full', 'original'].includes(w));
+  if (!song.length) return false; // (titles in other scripts: the looser matching handles those)
+  const skip = new Set([...artistNames(t).flatMap(w => tokens(plain(w))), ...tokens(plain(channelCore(r))), ...tokens(plain(r.author))]);
+  const noise = w => fillerOnly(w) || skip.has(w);
+  const res = cleanTitle(r.title, noise);
+  for (let k = 0; k + song.length <= res.length; k++) {
+    if (song.every((w, n) => res[k + n] === w)) return [...res.slice(0, k), ...res.slice(k + song.length)].every(noise);
+  }
+  return false;
+}
+// Says it's another version (remix, live, cover, sped up…) when the song itself isn't
+function otherVersion(r, t) {
+  const raw = String(r.title || '').toLowerCase(), song = String(t.title || '').toLowerCase();
+  const m = raw.match(BAD_VARIANT);
+  return !!m && !song.includes(m[1].split(' ')[0]);
+}
+// How well an upload suits the mode: audio wants the Topic track / official audio, video wants the music video
+function kindOf(r, mode) {
+  const raw = String(r.title || '').toLowerCase(), topic = isTopic(r);
+  const mv = /official (music )?video|music video|\bm\/?v\b|official visual|official film/.test(raw);
+  const aud = /official audio|\baudio\b/.test(raw);
+  const lyr = /lyric|visuali[sz]er/.test(raw);
+  if (mode === 'audio') return topic ? 4 : aud ? 3 : lyr ? 2 : mv ? 0 : 1;
+  return topic ? -1 : mv ? 4 : (aud || lyr) ? 0 : 2;
+}
+function lengthOK(r, t, mode) {
+  const full = t.durationMs ? t.durationMs / 1000 : 0;
+  if (!full || !r.seconds) return true;
+  if (mode === 'audio') return Math.abs(r.seconds - full) <= Math.max(20, full * 0.12);
+  return r.seconds >= full * 0.8 && r.seconds <= full + 300; // music videos often run longer (intros, skits)
+}
+function strictPick(list, t, mode, notId) {
+  const ok = list.filter(r => r.id && r.id !== notId && r.seconds <= 1200 && !isPreview(r, t) && !otherVersion(r, t) && titleMatches(r, t) && lengthOK(r, t, mode));
+  const byViews = (a, b) => (b.views || 0) - (a.views || 0);
+  // 1. the artist's own upload
+  const own = ok.filter(r => fromArtist(r, t) && kindOf(r, mode) >= 2);
+  if (own.length) { const best = Math.max(...own.map(r => kindOf(r, mode))); return own.filter(r => kindOf(r, mode) === best).sort(byViews)[0]; }
+  // 2. the most-played upload that's clearly this song by this artist
+  const names = artistNames(t);
+  const byArtist = r => { const hay = ' ' + norm(r.title) + ' ' + norm(r.author) + ' '; return names.some(a => hay.includes(' ' + a + ' ') || squash(hay).includes(squash(a))); };
+  const rest = ok.filter(r => byArtist(r) && kindOf(r, mode) >= (mode === 'audio' ? 3 : 4));
+  return rest.sort(byViews)[0] || null;
 }
 
 const inflight = new Map();
 const hot = new Map(); // matches already looked up this session (skips the database round-trip)
 export function forget(id) { id ? hot.delete(id) : hot.clear(); }
-export function findForTrack(t, { force = false, prefer = null } = {}) {
+export function findForTrack(t, { force = false, prefer = null, need = null } = {}) {
   if (!t) return Promise.reject(new Error('No song'));
   if (!force && hot.has(t.id)) return Promise.resolve(hot.get(t.id));
   if (!force && inflight.has(t.id)) return inflight.get(t.id);
   const p = (async () => {
     if (!force) {
       const c = await db.get('ytcache', t.id);
-      if (c && (c.video || c.audio)) { hot.set(t.id, c); if (hot.size > 2000) hot.delete(hot.keys().next().value); return c; }
+      // a match saved earlier that turns out to be a preview gets looked up again (your own links are kept)
+      const stalePreview = c && !c.manual && !c.fromSearch && [c.videoTitle, c.audioTitle].some(x => x && isPreview({ title: x }, t));
+      if (c && (c.video || c.audio) && !stalePreview) {
+        hot.set(t.id, c); if (hot.size > 2000) hot.delete(hot.keys().next().value);
+        if (!c.manual && !c.fromSearch && c.mv !== MATCH_V) recheckLater(t);
+        return c;
+      }
     }
     const base = `${mainArtist(t.artist)} ${t.title.replace(/\s*[\(\[](feat|ft|with)[^\)\]]*[\)\]]/i, '')}`;
-    const out = { video: null, audio: null, videoTitle: '', audioTitle: '', checkedAt: Date.now() };
+    const out = { video: null, audio: null, videoTitle: '', audioTitle: '', checkedAt: Date.now(), mv: MATCH_V };
     let list = await rawSearch(base, { prefer });
-    let v = pick(list, t, 'video'), a = pick(list, t, 'audio', v?.id);
+    let v = strictPick(list, t, 'video'), a = strictPick(list, t, 'audio', v?.id);
+    const save = async () => {
+      // nothing passed the strict rules: fall back to the looser scoring (video), and for audio use the music video
+      let vv = v || pickLoose(list, t, 'video', a?.id), aa = a, fromVideo = false;
+      if (!aa && vv) { aa = vv; fromVideo = true; }
+      if (!aa) aa = pickLoose(list, t, 'audio', vv?.id);
+      Object.assign(out, { video: null, audio: null, videoTitle: '', audioTitle: '', guess: undefined, audioFromVideo: undefined, strict: !!(v || a) || undefined });
+      if (vv) { out.video = vv.id; out.videoTitle = vv.title; if (vv.views) out.videoViews = vv.views; }
+      if (aa) { out.audio = aa.id; out.audioTitle = aa.title; if (aa.views) out.audioViews = aa.views; if (fromVideo) out.audioFromVideo = true; }
+      // last resort, only if the title still matches (songs in other scripts can't be checked this way)
+      const sp = plain(songCore(t)), named = r => !sp || (' ' + plain(r.title) + ' ').includes(' ' + sp + ' ');
+      const guess = !out.video && !out.audio && (list.find(r => named(r) && !isPreview(r, t) && !otherVersion(r, t)) || list.find(r => named(r) && !isPreview(r, t)) || (!sp ? list[0] : null));
+      if (guess) { out.audio = guess.id; out.audioTitle = guess.title; out.guess = true; if (guess.views) out.audioViews = guess.views; }
+      for (const k of Object.keys(out)) if (out[k] === undefined) delete out[k];
+      await db.put('ytcache', { ...out }, t.id);
+      notePop(t.id, out);
+      if (out.video || out.audio) hot.set(t.id, { ...out });
+      return { ...out };
+    };
     // Only spend a second search on whatever is still missing
     if (!a || !v) {
-      try {
-        const more = await rawSearch(`${base} ${!a ? 'official audio' : 'official music video'}`, { prefer });
+      const second = rawSearch(`${base} ${!a ? 'official audio' : 'official music video'}`, { prefer }).then(more => {
         const seen = new Set(list.map(r => r.id));
         list = [...list, ...more.filter(r => !seen.has(r.id))];
-        v = v || pick(list, t, 'video', a?.id); a = a || pick(list, t, 'audio', v?.id);
-      } catch { }
+        v = v || strictPick(list, t, 'video', a?.id); a = a || strictPick(list, t, 'audio', v?.id);
+      }).catch(() => { });
+      // The version you're about to play is already known: start it now, finish the other quietly
+      // (audio can start on the music video straight away: it's the fallback anyway)
+      if (need && (need === 'video' ? v : (a || v))) { const first = await save(); second.then(save).catch(() => { }); return first; }
+      await Promise.race([second, sleep(need ? 2500 : 60000)]);
     }
-    if (v) { out.video = v.id; out.videoTitle = v.title; }
-    if (a) { out.audio = a.id; out.audioTitle = a.title; }
-    if (!out.video && !out.audio && list[0]) { out.audio = list[0].id; out.audioTitle = list[0].title; out.guess = true; }
-    await db.put('ytcache', out, t.id);
-    if (out.video || out.audio) hot.set(t.id, out);
-    return out;
+    return save();
   })();
   inflight.set(t.id, p);
-  p.finally(() => inflight.delete(t.id));
+  p.finally(() => inflight.delete(t.id)).catch(() => { }); // (the caller handles the error; this copy mustn't show up as unhandled)
   return p;
+}
+
+// Matches made by older rules are re-checked quietly in the background, one at a time and gently paced,
+// only for songs you actually play or that come up next — the song keeps playing with its current match
+// meanwhile, and the better match is used from the next time it plays.
+const recheckQ = new Map();
+let recheckOn = false, recheckBudget = 150;
+function recheckLater(t) {
+  if (recheckBudget <= 0 || recheckQ.size >= Math.min(40, recheckBudget) || recheckQ.has(t.id) || inflight.has(t.id)) return; // (a short list: the songs you're actually playing)
+  recheckQ.set(t.id, t);
+  if (!recheckOn) runRecheck();
+}
+async function runRecheck() {
+  recheckOn = true;
+  try {
+    while (recheckQ.size && recheckBudget > 0) {
+      await sleep(document.hidden ? 6000 : 2500);
+      if (!navigator.onLine) continue;
+      const [id, t] = recheckQ.entries().next().value; recheckQ.delete(id);
+      const c = await db.get('ytcache', id);
+      if (!c || c.manual || c.fromSearch || c.mv === MATCH_V) continue;
+      recheckBudget--;
+      try {
+        const n = await findForTrack(t, { force: true });
+        if (!n.video && !n.audio) await db.put('ytcache', { ...c, mv: MATCH_V }, id); // nothing better found: keep the old match
+      } catch { await db.put('ytcache', { ...c, mv: MATCH_V }, id).catch(() => { }); }
+    }
+  } finally { recheckOn = false; }
 }
 
 // Match many songs quickly: a few parallel workers, each pinned to a different server.
@@ -321,4 +574,79 @@ export async function publicPlaylist(listId) {
     } catch (e) { record(base, false, 0, e.rate); }
   }
   throw new Error('Couldn\'t read that playlist. Make sure it\'s public or unlisted, or sign in with YouTube to import your private playlists.');
+}
+
+// ---------- Popularity (views & likes of each song's music video) ----------
+// Views come free with every search. Likes (and fresher views) are looked up in the background, only
+// for songs in a list sorted by "Most popular", a few at a time: 50 per request with a YouTube key,
+// otherwise one by one from free services, gently paced. Everything is saved with the song's match.
+const pop = new Map();   // track id -> score (missing = not known yet)
+let popReady = null;
+export const popularity = id => pop.has(id) ? pop.get(id) : -1;
+const scoreOf = c => {
+  const st = c?.stats, views = st?.v ?? (c?.video ? c.videoViews : null) ?? c?.audioViews ?? null;
+  if (views == null) return null;
+  return views + (st?.l || 0) * 20; // a like says more than a view
+};
+const popMeta = new Map(); // track id -> [video id, when its numbers were fetched]
+function notePop(id, c) { const sc = scoreOf(c); if (sc != null) pop.set(id, sc); const vid = c?.video || c?.audio; if (vid) popMeta.set(id, [vid, c.stats?.at || 0]); }
+export function loadPopularity() {
+  return popReady || (popReady = (async () => {
+    try { const [ks, vs] = await Promise.all([db.keys('ytcache'), db.all('ytcache')]); ks.forEach((k, i) => notePop(k, vs[i])); } catch { }
+  })());
+}
+const statsWanted = new Map(); // track id -> video id, waiting to be looked up
+const statsTried = new Set();
+let statsRunning = false, statsBudget = 400, statsFails = 0; // per visit, for the keyless route
+const STATS_AGE = 30 * 864e5;
+// Ask for views & likes of these songs (only ones with a match and no recent numbers)
+export async function wantStats(trackIds, onUpdate) {
+  await loadPopularity();
+  for (const id of trackIds) {
+    if (statsTried.has(id) || statsWanted.has(id)) continue;
+    const m = popMeta.get(id);
+    if (!m || Date.now() - m[1] < STATS_AGE) continue;
+    statsWanted.set(id, m[0]);
+  }
+  if (!statsRunning && statsWanted.size) runStats(onUpdate);
+}
+async function runStats(onUpdate) {
+  statsRunning = true;
+  const key = settings.ytKey || settings.ownerKey;
+  let changed = 0;
+  const save = async (id, v, l) => {
+    const c = await db.get('ytcache', id); if (!c) return;
+    c.stats = { v: +v || 0, l: +l || 0, at: Date.now() };
+    await db.put('ytcache', c, id); notePop(id, c);
+    if (++changed % 15 === 0) onUpdate?.();
+  };
+  try {
+    while (statsWanted.size) {
+      const batch = [...statsWanted].slice(0, key ? 50 : 1);
+      batch.forEach(([id]) => { statsWanted.delete(id); statsTried.add(id); });
+      if (key) {
+        try {
+          const d = await fetchJSON(`https://www.googleapis.com/youtube/v3/videos?part=statistics&id=${batch.map(b => b[1]).join(',')}&key=${encodeURIComponent(key)}`, 8000);
+          const by = new Map((d.items || []).map(i => [i.id, i.statistics]));
+          for (const [id, vid] of batch) { const st = by.get(vid); if (st) await save(id, st.viewCount, st.likeCount); }
+          continue;
+        } catch { } // key out of quota / blocked: fall through to the free route for this batch
+      }
+      for (const [id, vid] of batch) {
+        if (statsBudget-- <= 0) { statsWanted.clear(); break; }
+        const st = await freeStats(vid);
+        if (st) { statsFails = 0; await save(id, st.v, st.l); }
+        else if (++statsFails >= 5) { statsWanted.clear(); statsBudget = 0; break; } // the free services are down: try again next visit
+        await sleep(document.hidden ? 1500 : 350); // gentle on the free services, and quieter in the background
+      }
+    }
+  } finally { statsRunning = false; if (changed % 15) onUpdate?.(); }
+}
+// Keyless: Return YouTube Dislike's public API (views + likes), then an Invidious server
+async function freeStats(vid) {
+  try { const d = await fetchJSON(`https://returnyoutubedislikeapi.com/votes?videoId=${encodeURIComponent(vid)}`, 5000); if (d && d.viewCount != null) return { v: d.viewCount, l: d.likes }; } catch { }
+  for (const base of rankServers().filter(b => pool.get(b).kind === 'inv').slice(0, 2)) {
+    try { const d = await fetchJSON(`${base}/api/v1/videos/${encodeURIComponent(vid)}?fields=viewCount,likeCount`, 5000); if (d && d.viewCount != null) { record(base, true, 800); return { v: d.viewCount, l: d.likeCount }; } } catch (e) { record(base, false, 0, e.rate); }
+  }
+  return null;
 }

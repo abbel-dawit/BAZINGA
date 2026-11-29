@@ -49,6 +49,7 @@ const db = {
   put: (store, val, key) => tx(store, 'readwrite', s => { key === undefined ? s.put(val) : s.put(val, key); }),
   putMany: (store, vals) => tx(store, 'readwrite', s => { for (const v of vals) s.put(v); }),
   del: (store, key) => tx(store, 'readwrite', s => { s.delete(key); }),
+  delMany: (store, keys) => tx(store, 'readwrite', s => { for (const k of keys) s.delete(k); }),
   clear: (store) => tx(store, 'readwrite', s => { s.clear(); }),
   async destroy() {
     if (dbp) { (await dbp).close(); dbp = null; }
@@ -56,14 +57,37 @@ const db = {
   }
 };
 
-// Simple key/value helpers
+// Simple key/value helpers.
+// Items in SYNC_KV travel to your other synced devices. Each change is time-stamped so devices can tell
+// which copy is newer. Removing one only reaches your other devices when you asked for that
+// (e.g. "Disconnect"); things that just expire on this device are never removed elsewhere.
+const SYNC_KV = ['spotifyClientId', 'spotifyToken', 'ytToken', 'ytLinks', 'ytUploads', 'taste', 'plPlays', 'mixPl'];
+const SYNCED = new Set(SYNC_KV);
+let stampsP = null, chain = Promise.resolve();
+const kvHooks = [];
+const onSyncedKvChange = fn => kvHooks.push(fn); // sync.js: send the change to your other devices
+const changedKv = k => kvHooks.forEach(f => { try { f(k); } catch { } });
+const loadStamps = () => stampsP || (stampsP = db.get('kv', '__stamps').then(v => v || {}).catch(() => ({})));
+function editStamps(fn) {
+  chain = chain.then(async () => { const s = await loadStamps(); fn(s); await db.put('kv', s, '__stamps'); }).catch(() => { });
+  return chain;
+}
 const kv = {
   get: (k, dflt = null) => db.get('kv', k).then(v => v === undefined ? dflt : v),
-  set: (k, v) => db.put('kv', v, k),
-  del: (k) => db.del('kv', k)
+  set: async (k, v) => { await db.put('kv', v, k); if (SYNCED.has(k)) { await editStamps(s => { s[k] = { ts: Date.now() }; }); changedKv(k); } },
+  del: async (k, { everywhere = false } = {}) => {
+    await db.del('kv', k);
+    if (SYNCED.has(k)) { await editStamps(s => { if (everywhere) s[k] = { ts: Date.now(), del: true }; else delete s[k]; }); if (everywhere) changedKv(k); }
+  },
+  // for sync: read the time stamps, and write a value that came from another device (keeping its stamp)
+  stamps: async () => ({ ...(await loadStamps()) }),
+  putSynced: async (k, rec) => {
+    if (rec.del) await db.del('kv', k); else await db.put('kv', rec.v, k);
+    await editStamps(s => { s[k] = rec.del ? { ts: rec.ts, del: true } : { ts: rec.ts }; });
+  }
 };
 
-return { STORES, db, kv };
+return { STORES, db, SYNC_KV, onSyncedKvChange, kv };
 })();
 // ---------- util.js ----------
 const __m_util = (() => {
@@ -78,8 +102,16 @@ function esc(s) {
 }
 
 // Normalise a title/artist for matching ("Song (feat. X) - Remastered 2011" -> "song")
+// (remembered: the same few thousand names and titles get normalised over and over while you browse)
+const normMemo = new Map();
 function norm(s) {
-  return String(s ?? '')
+  const k = String(s ?? '');
+  let v = normMemo.get(k);
+  if (v === undefined) { v = normNow(k); if (normMemo.size > 30000) normMemo.clear(); normMemo.set(k, v); }
+  return v;
+}
+function normNow(s) {
+  return s
     .toLowerCase()
     .normalize('NFKD').replace(/[̀-ͯ]/g, '')
     .replace(/\s*[\(\[][^\)\]]*(feat|ft\.|with|remaster|version|edit|mono|stereo|live|deluxe)[^\)\]]*[\)\]]/g, '')
@@ -120,7 +152,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // Event bus
 const bus = new EventTarget();
-const on = (ev, fn) => bus.addEventListener(ev, e => fn(e.detail));
+const on = (ev, fn) => { const h = e => fn(e.detail); bus.addEventListener(ev, h); return () => bus.removeEventListener(ev, h); };
 const emit = (ev, detail) => bus.dispatchEvent(new CustomEvent(ev, { detail }));
 const toast = (msg, kind = 'info') => emit('toast', { msg, kind });
 
@@ -235,6 +267,168 @@ const genreOf = t => broadGenre(t?.genre);
 
 return { $, $$, uid, esc, norm, mainArtist, splitArtists, displayTitle, trackKey, albumKey, fmtTime, fmtDur, yearOf, debounce, sleep, on, emit, toast, jsonp, imageToDataURL, downloadBlob, packToString, unpackString, hashColor, broadGenre, genreOf };
 })();
+// ---------- share.js ----------
+const __m_share = (() => {
+// Share links, v2 — the whole song / playlist / album still travels inside the link (nothing is uploaded),
+// written much more compactly than v1:
+//  • plain text (tab between fields, one line per song) instead of JSON, compressed with deflate
+//  • anything the same as the song above is written as one character (album, artist, year, cover…)
+//  • the long picture addresses of the music stores are cut down to the part that changes
+//  • the audio version is "=" when it's the same video as the music video; times are in seconds
+//  • a playlist carries full covers for its first few songs only: the rest show the song's video picture
+//    until it's saved, and the saving device then finds the proper covers by itself (like any import)
+// Old v1 links ("z…" / "j…") keep working: unpackShare reads both.
+const { yearOf, unpackString } = __m_util;
+
+const G = globalThis;
+const b64u = bytes => { let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); };
+const unb64u = s => { const b = atob(s.replace(/-/g, '+').replace(/_/g, '/')); const u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; };
+async function squeeze(bytes, how) { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new G.CompressionStream(how))).arrayBuffer()); }
+async function unsqueeze(bytes, how) { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new G.DecompressionStream(how))).arrayBuffer()); }
+
+// ---------- covers, written short ----------
+// Apple:   https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/ab/cd/ef/abcdef12-…/file.jpg/600x600bb.jpg
+// Deezer:  https://cdn-images.dzcdn.net/images/cover/<md5>/500x500-000000-80-0-0.jpg
+// YouTube: https://i.ytimg.com/vi/<id>/hqdefault.jpg   (usually the song's own video: one letter)
+// Spotify: https://i.scdn.co/image/<hash>
+const RE_APPLE = /^https?:\/\/is\d+-ssl\.mzstatic\.com\/image\/thumb\/(.+)\/(\d+)x\2bb\.(jpg|png|webp)$/i;
+const RE_APPLE_UUID = /^([A-Za-z]+)(\d*)\/v4\/([0-9a-f]{2})\/([0-9a-f]{2})\/([0-9a-f]{2})\/([0-9a-f]{8})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{12})\/(.+)$/;
+const RE_DEEZER = /^https?:\/\/(?:e-cdns-images|cdn-images|cdns-images)\.dzcdn\.net\/images\/(cover|artist)\/([0-9a-f]{32})\/(\d+)x\3-000000-80-0-0\.jpg$/i;
+const RE_YT = /^https?:\/\/i\d?\.ytimg\.com\/vi\/([\w-]{11})\/(\w+)\.jpg$/;
+const RE_SPOT = /^https?:\/\/i\.scdn\.co\/image\/([0-9a-f]{40})$/;
+function artOut(u, vid, aid) {
+  if (!u || u.startsWith('data:')) return '';
+  let m = RE_APPLE.exec(u);
+  if (m) {
+    const ext = m[3].toLowerCase() === 'jpg' ? '' : '|' + m[3].toLowerCase();
+    const k = RE_APPLE_UUID.exec(m[1]);
+    if (k && k[6].startsWith(k[3] + k[4] + k[5])) return 'A' + (k[1] === 'Music' ? '' : k[1] + '!') + k[2] + '.' + k[6] + k[7] + k[8] + k[9] + k[10] + '/' + k[11] + ext;
+    return 'a' + m[1] + ext;
+  }
+  if ((m = RE_DEEZER.exec(u))) return (m[1] === 'cover' ? 'd' : 'D') + m[2];
+  if ((m = RE_YT.exec(u))) {
+    const tail = m[2] === 'hqdefault' ? '' : '/' + m[2];
+    if (!tail && m[1] === vid) return 'v';
+    if (!tail && m[1] === aid) return 'u';
+    return 'Y' + m[1] + tail;
+  }
+  if ((m = RE_SPOT.exec(u))) return 's' + m[1];
+  return /^https?:\/\//.test(u) ? u : '';
+}
+function artIn(c, vid, aid) {
+  if (!c) return '';
+  if (c.startsWith('http')) return c;
+  const k = c[0], r = c.slice(1);
+  if (k === 'A') {
+    const m = /^(?:([A-Za-z]+)!)?(\d*)\.([0-9a-f]{32})\/(.+?)(?:\|(\w+))?$/.exec(r); if (!m) return '';
+    const h = m[3], uuid = `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+    return `https://is1-ssl.mzstatic.com/image/thumb/${m[1] || 'Music'}${m[2]}/v4/${h.slice(0, 2)}/${h.slice(2, 4)}/${h.slice(4, 6)}/${uuid}/${m[4]}/600x600bb.${m[5] || 'jpg'}`;
+  }
+  if (k === 'a') { const m = /^(.+?)(?:\|(\w+))?$/.exec(r); return `https://is1-ssl.mzstatic.com/image/thumb/${m[1]}/600x600bb.${m[2] || 'jpg'}`; }
+  if (k === 'd' || k === 'D') return `https://cdn-images.dzcdn.net/images/${k === 'd' ? 'cover' : 'artist'}/${r}/500x500-000000-80-0-0.jpg`;
+  if (k === 'v' || k === 'u') { const id = k === 'v' ? vid : aid; return id ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : ''; }
+  if (k === 'Y') { const [id, q] = r.split('/'); return `https://i.ytimg.com/vi/${id}/${q || 'hqdefault'}.jpg`; }
+  if (k === 's') return `https://i.scdn.co/image/${r}`;
+  return '';
+}
+// The address a cover comes back as (Apple / Deezer pictures come back at the size BAZINGA! asks for anyway)
+const artNormal = (u, vid, aid) => artIn(artOut(u, vid, aid), vid, aid);
+
+// ---------- pack / unpack ----------
+const clean = v => String(v ?? '').replace(/[\t\n\r]+/g, ' ').trim();
+// a real value that looks like one of the short marks (" or =) is written with a \ in front
+const mark = v => (v === '"' || v === '=' || v.startsWith('\\') ? '\\' + v : v);
+const unmark = v => (v.startsWith('\\') ? v.slice(1) : v);
+const ART_KEEP = 6;
+const KINDS = { song: 's', playlist: 'p', album: 'a' }, KIND_OF = { s: 'song', p: 'playlist', a: 'album' };
+// tracks: [{ title, artist, album, year, genre, durationMs, artwork, video, audio }]
+function shareText({ kind, name, by, artwork, tracks, keepArt = kind === 'playlist' ? ART_KEEP : Infinity }) {
+  const ts = tracks.map(t => ({
+    title: clean(t.title), artist: clean(t.artist), album: clean(t.album), year: +t.year || '', genre: clean(t.genre),
+    dur: t.durationMs ? Math.round(t.durationMs / 1000) : '', vid: clean(t.video), aid: clean(t.audio), art: t.artwork || ''
+  }));
+  // what most songs share (an album: the album, artist, year and genre) goes in the first line once
+  const common = f => { const v = ts[0]?.[f]; return ts.length > 1 && ts.every(t => t[f] === v) ? v : ''; };
+  const head = { album: common('album'), artist: common('artist'), year: common('year'), genre: common('genre') };
+  const headArt = artOut(artwork || '', '', '');
+  const lines = ['B2\t' + [KINDS[kind] || 'p', clean(name), clean(by), headArt, mark(head.album), mark(head.artist), head.year, mark(head.genre)].join('\t').replace(/\t+$/, '')];
+  let prev = { ...head, art: headArt };
+  ts.forEach((t, n) => {
+    let art = artOut(t.art, t.vid, t.aid);
+    // past the first few songs, a cover that would cost a whole address is left out (a cover that's the
+    // same as the one above, or the playlist's own, costs one character and stays)
+    if (n >= keepArt && art && art !== headArt && art !== prev.art && !'vu'.includes(art)) art = '';
+    const same = (f, v) => (v !== '' && v === prev[f] ? '"' : mark(String(v)));
+    const f = [
+      t.title,
+      same('artist', t.artist),
+      same('album', t.album),
+      same('year', t.year),
+      same('genre', t.genre),
+      String(t.dur),
+      art && art === headArt && !'vu'.includes(art) ? '=' : art && art === prev.art && !'vu'.includes(art) ? '"' : art,
+      t.vid,
+      t.aid && t.aid === t.vid ? '=' : t.aid
+    ];
+    lines.push(f.join('\t').replace(/\t+$/, ''));
+    prev = { artist: t.artist, album: t.album, year: t.year, genre: t.genre, art };
+  });
+  return lines.join('\n');
+}
+function parseShareText(text) {
+  const lines = text.split('\n');
+  const h = lines[0].split('\t');
+  if (h[0] !== 'B2') throw new Error('Not a BAZINGA! share');
+  const d = { k: KIND_OF[h[1]] || 'playlist', n: h[2] || '', by: h[3] || '', a: artIn(h[4] || '', '', ''), t: [] };
+  let prev = { album: unmark(h[5] || ''), artist: unmark(h[6] || ''), year: +h[7] || 0, genre: unmark(h[8] || ''), art: h[4] || '' };
+  const headArt = h[4] || '';
+  for (const line of lines.slice(1)) {
+    if (!line) continue;
+    const f = line.split('\t');
+    const pick = (i, k) => (f[i] === '"' ? prev[k] : unmark(f[i] ?? ''));
+    const vid = f[7] || '', aid = f[8] === '=' ? vid : (f[8] || '');
+    const artCode = f[6] === '=' ? headArt : f[6] === '"' ? prev.art : (f[6] || '');
+    const t = { title: f[0] || '', artist: pick(1, 'artist'), album: pick(2, 'album'), year: +pick(3, 'year') || 0, genre: pick(4, 'genre'), dur: +f[5] || 0 };
+    d.t.push([t.title, t.artist, t.album, t.year, t.genre, t.dur * 1000, artIn(artCode, vid, aid), vid, aid]);
+    prev = { artist: t.artist, album: t.album, year: t.year, genre: t.genre, art: artCode };
+  }
+  return d;
+}
+const canSqueeze = () => 'CompressionStream' in G && 'DecompressionStream' in G;
+// "y…" = v2 compressed;  "x…" = v2 uncompressed (browsers without compression, e.g. iPhones before iOS 16.4)
+async function packShare(o) {
+  const bytes = new TextEncoder().encode(shareText(o));
+  if (canSqueeze()) { try { return 'y' + b64u(await squeeze(bytes, 'deflate-raw')); } catch { } }
+  return 'x' + b64u(bytes);
+}
+async function unpackShare(str) {
+  str = String(str || '').trim();
+  const mode = str[0];
+  if (mode === 'y' || mode === 'x') {
+    let bytes = unb64u(str.slice(1));
+    if (mode === 'y') {
+      if (!canSqueeze()) throw new Error('This browser is too old to open this link — update it, or open the link in Chrome.');
+      bytes = await unsqueeze(bytes, 'deflate-raw');
+    }
+    return parseShareText(new TextDecoder().decode(bytes));
+  }
+  return unpackString(str); // v1
+}
+// Pull a BAZINGA! link out of anything pasted or scanned (a whole message, a link from another copy of
+// BAZINGA!, a link the chat app wrapped onto two lines…)
+function findShareRef(text) {
+  const s = String(text || '').replace(/\s+/g, '');
+  let m = s.match(/#\/(s|r)\/([A-Za-z0-9_\-.~%]+)/);
+  if (m) return { kind: m[1], data: decodeURIComponent(m[2]) };
+  m = s.match(/#\/(link|c)\/([A-Za-z0-9_-]+)/);
+  if (m) return { kind: m[1], data: m[2] };
+  if (/^[yxzj][A-Za-z0-9_-]{40,}$/.test(s)) return { kind: 's', data: s };
+  return null;
+}
+{ yearOf };
+
+return { artNormal, shareText, parseShareText, packShare, unpackShare, findShareRef };
+})();
 // ---------- ui.js ----------
 const __m_ui = (() => {
 // Reusable UI pieces: icons, rows, cards, menus, modals, toasts, filters.
@@ -296,9 +490,84 @@ const I = {
   spotify: '<circle cx="12" cy="12" r="10"/><path d="M7 9.5c3.5-1 7-.7 10 1M7.5 12.8c3-.8 5.6-.5 8 .9M8 16c2.3-.5 4.3-.3 6 .7"/>',
   grip: '<circle cx="9" cy="7" r="1.2" fill="currentColor"/><circle cx="15" cy="7" r="1.2" fill="currentColor"/><circle cx="9" cy="12" r="1.2" fill="currentColor"/><circle cx="15" cy="12" r="1.2" fill="currentColor"/><circle cx="9" cy="17" r="1.2" fill="currentColor"/><circle cx="15" cy="17" r="1.2" fill="currentColor"/>',
   expand: '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>',
-  shrink: '<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>'
+  shrink: '<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>',
+  lock: '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.6" r="1.3" fill="currentColor"/>',
+  unlock: '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.2"/><path d="M8 10.5V7.5a4 4 0 0 1 7.6-1.7"/><circle cx="12" cy="15.6" r="1.3" fill="currentColor"/>',
+  qr: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM18 14h3M14 18v3"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  timer: '<circle cx="12" cy="13.5" r="7.5"/><path d="M12 9.5v4l2.6 1.6M9.5 2.5h5M12 2.5V6M18.8 6.7l1.5-1.5"/>',
+  moon: '<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>',
+  thumbUp: '<path d="M7 10v11H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"/><path d="M7 10l4-7a2.5 2.5 0 0 1 3 2.6L13.4 9H19a2 2 0 0 1 2 2.3l-1.3 8A2 2 0 0 1 17.7 21H7"/>',
+  thumbDown: '<path d="M17 14V3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1z"/><path d="M17 14l-4 7a2.5 2.5 0 0 1-3-2.6l.6-3.4H5a2 2 0 0 1-2-2.3l1.3-8A2 2 0 0 1 6.3 3H17"/>',
+  wave: '<path d="M3 10v4M7 7v10M11 4v16M15 8v8M19 6v12M23 11v2" stroke-width="2.2"/>',
+  help: '<circle cx="12" cy="12" r="9.5"/><path d="M9.3 9.2a2.8 2.8 0 0 1 5.4 1c0 1.9-2.7 2.5-2.7 4.2"/><circle cx="12" cy="17.6" r="1.1" fill="currentColor" stroke="none"/>',
+  speaker: '<rect x="5" y="2.5" width="14" height="19" rx="2.5"/><circle cx="12" cy="14.5" r="3.6"/><circle cx="12" cy="7" r="1.2" fill="currentColor" stroke="none"/>',
+  bluetooth: '<path d="M7 7l10 10-5 4.5V2.5L17 7 7 17"/>',
+  sad: '<circle cx="12" cy="12" r="10"/><path d="M8 16.5c1-1.4 2.4-2.1 4-2.1s3 .7 4 2.1"/><circle cx="8.8" cy="9.6" r="1.1" fill="currentColor"/><circle cx="15.2" cy="9.6" r="1.1" fill="currentColor"/>'
 };
 const icon = (n, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${I[n] || ''}</svg>`;
+
+// ---------- Theme colour ----------
+// One accent colour drives the whole app: buttons, glows, the logo bolt, the app icon and the wordmark shadow.
+// The choice is mirrored to localStorage so index.html can paint the splash screen in it before the app loads.
+const THEMES = [
+  ['volt', 'Volt', [255, 214, 10]],
+  ['mint', 'Mint', [16, 185, 129]], ['violet', 'Violet', [139, 61, 255]], ['indigo', 'Indigo', [99, 102, 241]],
+  ['ocean', 'Ocean', [47, 128, 255]], ['cyan', 'Cyan', [6, 182, 212]], ['gold', 'Gold', [245, 180, 0]],
+  ['sunset', 'Sunset', [255, 106, 43]], ['rose', 'Rose', [236, 72, 153]], ['crimson', 'Crimson', [239, 68, 68]]
+];
+let themeName = 'volt';
+try { const t = localStorage.getItem('bz_theme'); if (THEMES.some(x => x[0] === t)) themeName = t; } catch { }
+const currentTheme = () => themeName;
+// Path of a logo/app icon in the current colour (the original yellow files are the "volt" set)
+const logoSrc = (n = 'icon-192', name = themeName) => name === 'volt' ? `icons/${n}.png` : `icons/theme/${name}-${n}.png`;
+function hsl([r, g, b]) {
+  r /= 255; g /= 255; b /= 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
+  if (!d) return [0, 0, l];
+  const s = d / (1 - Math.abs(2 * l - 1));
+  const h = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [(h * 60 + 360) % 360, s, l];
+}
+function rgbOf([h, s, l]) {
+  const c = (1 - Math.abs(2 * l - 1)) * s, x = c * (1 - Math.abs((h / 60) % 2 - 1)), m = l - c / 2;
+  const [r, g, b] = h < 60 ? [c, x, 0] : h < 120 ? [x, c, 0] : h < 180 ? [0, c, x] : h < 240 ? [0, x, c] : h < 300 ? [x, 0, c] : [c, 0, x];
+  return [r, g, b].map(v => Math.round((v + m) * 255));
+}
+function themeVars(name) {
+  const rgb = (THEMES.find(t => t[0] === name) || THEMES[0])[2];
+  const [h, s, l] = hsl(rgb);
+  const two = name === 'volt' ? [255, 149, 0] : rgbOf([(h - 18 + 360) % 360, Math.min(1, s * 1.05), l * 0.82]);
+  const hi = rgbOf([h, s, Math.min(0.85, l + 0.12)]);
+  const hex = c => '#' + c.map(v => v.toString(16).padStart(2, '0')).join('');
+  return { '--volt': hex(rgb), '--volt-rgb': rgb.join(' '), '--volt-2': hex(two), '--volt-2-rgb': two.join(' '), '--volt-hi': hex(hi) };
+}
+function applyTheme(name) {
+  if (!THEMES.some(t => t[0] === name)) name = 'volt';
+  themeName = name;
+  const vars = themeVars(name);
+  try { localStorage.setItem('bz_theme', name); localStorage.setItem('bz_theme_vars', JSON.stringify(vars)); } catch { }
+  const root = document.documentElement;
+  for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v);
+  root.style.setProperty('--logo-url', `url("${new URL(logoSrc('icon-192'), location.href).href}")`);
+  root.dataset.theme = name;
+  // Every logo already on the page
+  document.querySelectorAll('img').forEach(img => {
+    const m = (img.getAttribute('src') || '').match(/^icons\/(?:theme\/[a-z]+-)?(icon-192|icon-512|app-192|app-512)\.png/);
+    if (m) img.setAttribute('src', logoSrc(m[1]));
+  });
+  // Tab icon follows the colour right away
+  const set = (sel, href) => { const l = document.querySelector(sel); if (l) l.setAttribute('href', href); };
+  set('link[rel="icon"][sizes="32x32"]', logoSrc('favicon-32'));
+  set('link[rel="icon"][sizes="16x16"]', logoSrc('favicon-16'));
+  set('link[rel="apple-touch-icon"]', logoSrc('apple-touch-icon')); // iPhone/iPad read this when you tap "Add to Home Screen"
+  // Home Screen / installed-app icon: the icon addresses never change (an installed app only re-checks
+  // the same addresses); the service worker answers them with this colour's icons instead.
+  // Telling the service worker = saving the colour where it can read it.
+  try { caches.open('bz-meta').then(c => c.put('theme', new Response(name))).catch(() => { }); } catch { }
+  try { navigator.serviceWorker?.controller?.postMessage({ theme: name }); } catch { }
+  emit('theme', name);
+}
 
 // Ask image servers for the size we actually show (a 42px row thumbnail doesn't need a 1000px image)
 function sized(src, px) {
@@ -309,18 +578,65 @@ function sized(src, px) {
     .replace(/\/(\d+)x\1-000000-80-0-0\.jpg$/, `/${Math.max(d, 250)}x${Math.max(d, 250)}-000000-80-0-0.jpg`) // Deezer
     .replace(/\/vi\/([\w-]{11})\/(hq|maxres|sd)default\.jpg$/, (m, id) => `/vi/${id}/${d <= 120 ? 'mqdefault' : 'hqdefault'}.jpg`); // YouTube
 }
+// Pictures this device has already loaded (remembered between visits): they're shown straight away,
+// no fade, no lazy loading — the browser / offline cache has them. Everything else shows the song's
+// letter on its own colour until the picture has arrived, then fades in.
+const seenImg = new Set();
+try { for (const u of JSON.parse(localStorage.getItem('bz_imgs') || '[]')) seenImg.add(u); } catch { }
+let saveImgT = null;
+window.__bzImg = img => {
+  img.parentNode?.classList.add('ld');
+  const u = img.getAttribute('src'); if (!u || seenImg.has(u)) return;
+  seenImg.add(u);
+  if (seenImg.size > 5000) seenImg.delete(seenImg.values().next().value); // (bounded, for long sessions)
+  // saved in a quiet moment, not while pictures are pouring in as you scroll
+  clearTimeout(saveImgT); saveImgT = setTimeout(() => (window.requestIdleCallback || setTimeout)(() => { try { localStorage.setItem('bz_imgs', JSON.stringify([...seenImg].slice(-4000))); } catch { } }), 5000);
+};
 function cover(src, label, cls = '') {
   const px = /\bsm\b|qt-art|pb-art/.test(cls) ? 64 : /np-art|hero/.test(cls) ? 600 : 200;
-  if (src) return `<div class="cover ${cls}"><img src="${esc(sized(src, px))}" alt="" loading="lazy" decoding="async" onerror="this.parentNode.classList.add('noimg');this.remove()"><span>${esc((label || '?')[0])}</span></div>`;
-  return `<div class="cover noimg ${cls}" style="--c:${hashColor(label)}"><span>${esc((label || '?')[0].toUpperCase())}</span></div>`;
+  const eager = /hero|np-art|pb-art/.test(cls);
+  const letter = esc((label || '?')[0].toUpperCase());
+  if (src) {
+    const u = sized(src, px), known = seenImg.has(u);
+    return `<div class="cover ${cls} ${known ? 'ld known' : ''}" style="--c:${hashColor(label)}"><img src="${esc(u)}" alt="" ${eager || known ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" onload="__bzImg(this)" onerror="this.parentNode.classList.add('noimg');this.remove()"><span data-l="${letter}">${letter}</span></div>`;
+  }
+  return `<div class="cover noimg ${cls}" style="--c:${hashColor(label)}"><span data-l="${letter}">${letter}</span></div>`;
 }
+
+// Letter placeholders (no picture yet) sit exactly in the middle of their square / circle. Fonts put the
+// capital letters a little high or low inside their line, so the real font is measured once it has
+// loaded and the letters are nudged by that amount (whatever font the device ends up using).
+function centerLetters() {
+  try {
+    const fam = getComputedStyle(document.documentElement).getPropertyValue('--display').trim() || 'sans-serif';
+    const c = document.createElement('canvas').getContext('2d');
+    c.font = `800 100px ${fam}`;
+    const m = c.measureText('H');
+    const A = m.fontBoundingBoxAscent, D = m.fontBoundingBoxDescent, cap = m.actualBoundingBoxAscent;
+    if (!(A > 0) || !(cap > 0)) return;
+    // with line-height 1 the capital's middle sits (A - D - cap) / 2 below the box's middle
+    const dy = Math.max(-0.2, Math.min(0.2, -(A - D - cap) / 2 / 100));
+    document.documentElement.style.setProperty('--letter-dy', dy.toFixed(3) + 'em');
+    // …and sideways: each letter's ink is a little left or right of the middle of its own width
+    let css = '';
+    for (const ch of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') {
+      const g = c.measureText(ch), dx = (g.width / 2 - (g.actualBoundingBoxRight - g.actualBoundingBoxLeft) / 2) / 100;
+      if (Math.abs(dx) > 0.004) css += `.cover>span[data-l="${ch}"]{--letter-dx:${Math.max(-0.15, Math.min(0.15, dx)).toFixed(3)}em}`;
+    }
+    let st = document.getElementById('bz-letters');
+    if (!st) { st = document.createElement('style'); st.id = 'bz-letters'; document.head.appendChild(st); }
+    st.textContent = css;
+  } catch { }
+}
+centerLetters();
+try { document.fonts?.ready.then(centerLetters); document.fonts?.addEventListener?.('loadingdone', centerLetters); } catch { }
 
 // One song row. `ctx` = {list, index, playlistId}
 function trackRow(t, i, ctx = {}, playingId) {
   const isNow = false; // highlighting is done by markNow() so only ONE row lights up
   const main = t.artist || '';
   const artists = `<a href="#/artist/${encodeURIComponent(main)}" class="lnk">${esc(main)}</a>`;
-  return `<div class="row ${isNow ? 'now' : ''} ${t.isVideo ? 'is-video' : ''}" data-act="play-row" data-list="${ctx.list}" data-i="${i}" data-id="${esc(t.id)}" role="button" tabindex="0">
+  return `<div class="row ${isNow ? 'now' : ''} ${t.isVideo ? 'is-video' : ''}" data-act="play-row" data-list="${ctx.list}" data-i="${i}" data-id="${esc(t.id)}" role="button" tabindex="0">${ctx.grip ? `<span class="grip row-grip" title="Drag to reorder" aria-hidden="true">${icon('grip')}</span>` : ''}
     <div class="row-num">${isNow ? '<span class="eq"><i></i><i></i><i></i></span>' : (ctx.numbered ? (t.trackNumber || i + 1) : '')}${cover(t.artwork, t.title, t.isVideo ? 'sm wide' : 'sm')}</div>
     <div class="row-main">
       <div class="row-title"><span class="tt">${esc(displayTitle(t))}</span>${t.explicit ? '<span class="e">E</span>' : ''}${t.localFileId ? `<span class="off" title="Available offline">${icon('offline')}</span>` : ''}</div>
@@ -334,40 +650,141 @@ function trackRow(t, i, ctx = {}, playingId) {
   </div>`;
 }
 
-function card({ href, img, title, sub, round = false, act = '', id = '' }) {
+function card({ href, img, title, sub, round = false, act = '', id = '', extra = '' }) {
   return `<a class="card" href="${href}">
-    <div class="card-art ${round ? 'round' : ''}">${cover(img, title)}${act ? `<button class="fab-play" data-act="${act}" data-id="${esc(id)}" aria-label="Play">${icon('play')}</button>` : ''}</div>
+    <div class="card-art ${round ? 'round' : ''}">${cover(img, title)}${extra}${act ? `<button class="fab-play" data-act="${act}" data-id="${esc(id)}" aria-label="Play">${icon('play')}</button>` : ''}</div>
     <div class="card-t">${esc(title)}</div><div class="card-s">${esc(sub || '')}</div></a>`;
 }
 
 // ---------- Toasts ----------
+// New notifications land on top of the older ones in a neat pile instead of a growing list (un-liking
+// ten songs no longer covers the page): the newest is in front, the two before it peek out behind it,
+// older ones wait out of sight. Rest the pointer on the pile (or tap it) to spread it out and reach an
+// older "Undo"; swipe any notification left or right to send it away. Timers pause while you're on it.
+const TOAST_MAX = 6;
+let toastRoot = null, spread = false, spreadT = 0, paused = false;
+const liveToasts = () => toastRoot ? [...toastRoot.children].filter(el => !el.classList.contains('out') && !el.classList.contains('gone')) : [];
+function layoutToasts() {
+  const root = toastRoot; if (!root) return;
+  let live = liveToasts();
+  // too many at once: the oldest ordinary ones go straight away (progress bars stay)
+  while (live.length > TOAST_MAX) { const old = live.find(el => !el.classList.contains('prog')); if (!old) break; dismissToast(old, 0, true); live = liveToasts(); }
+  if (live.length < 2 && spread) spread = false;
+  // measure every toast at its own size first, then pile (or spread) them
+  for (const el of live) { el.style.removeProperty('--h'); el.style.removeProperty('--w'); }
+  const hs = live.map(el => el.offsetHeight), ws = live.map(el => el.offsetWidth);
+  const n = live.length, front = n - 1;
+  let y = 0;
+  for (let k = front; k >= 0; k--) {
+    const el = live[k], i = front - k; // 0 = newest
+    el.style.zIndex = String(60 - i);
+    el.classList.toggle('behind', i > 0 && !spread);
+    el.classList.toggle('hid', i > 2 && !spread);
+    if (spread) { el.style.setProperty('--y', -y + 'px'); el.style.setProperty('--s', '1'); y += hs[k] + 8; }
+    else {
+      el.style.setProperty('--y', (-i * 9) + 'px'); el.style.setProperty('--s', String(1 - Math.min(i, 3) * 0.05));
+      if (i > 0) { el.style.setProperty('--h', hs[front] + 'px'); el.style.setProperty('--w', Math.max(ws[front], 120) + 'px'); }
+    }
+  }
+  root.classList.toggle('spread', spread);
+  root.style.setProperty('--pile', (spread ? y : (hs[front] || 0) + Math.min(n - 1, 2) * 9) + 'px');
+}
+function setSpread(on) {
+  clearTimeout(spreadT);
+  on = !!on && liveToasts().length > 1;
+  if (on === spread) return;
+  spread = on; layoutToasts(); on ? pauseToasts() : resumeToasts();
+}
+function armToast(el, ms) { el._left = ms; if (!paused) { el._t0 = Date.now(); el._timer = setTimeout(() => dismissToast(el), ms); } }
+function pauseToasts() {
+  if (paused) return; paused = true;
+  for (const el of liveToasts()) if (el._timer) { clearTimeout(el._timer); el._timer = 0; el._left = Math.max(1200, el._left - (Date.now() - el._t0)); }
+}
+function resumeToasts() {
+  if (!paused || spread) return; paused = false;
+  liveToasts().forEach((el, i, all) => { if (el._left) { el._t0 = Date.now(); el._timer = setTimeout(() => dismissToast(el), el._left + (all.length - 1 - i) * 250); } });
+}
+function dismissToast(el, dir = 0, instant = false) {
+  if (!el || el.classList.contains('out') || el.classList.contains('gone')) return;
+  clearTimeout(el._timer); el._timer = 0; el._left = 0;
+  if (dir) { el.classList.add('gone'); el.style.setProperty('--dx', (dir * Math.max(innerWidth, 500)) + 'px'); el.style.opacity = '0'; }
+  else el.classList.add('out');
+  setTimeout(() => { el.remove(); layoutToasts(); }, instant ? 0 : 300);
+  layoutToasts();
+}
+// Swipe left / right to dismiss (the pile itself scrolls nothing, so horizontal moves are ours)
+function swipeToast(el) {
+  let x0 = 0, y0 = 0, t0 = 0, dx = 0, drag = false, down = false, id = null;
+  el.addEventListener('pointerdown', e => {
+    if (e.button > 0 || e.target.closest('button')) return;
+    down = true; drag = false; dx = 0; x0 = e.clientX; y0 = e.clientY; t0 = Date.now(); id = e.pointerId;
+    pauseToasts();
+  });
+  el.addEventListener('pointermove', e => {
+    if (!down || e.pointerId !== id) return;
+    const mx = e.clientX - x0, my = e.clientY - y0;
+    if (!drag) { if (Math.abs(mx) > 6 && Math.abs(mx) > Math.abs(my)) { drag = true; el.classList.add('drag'); try { el.setPointerCapture(id); } catch { } } else if (Math.abs(my) > 10) { down = false; return; } else return; }
+    dx = mx;
+    el.style.setProperty('--dx', dx + 'px');
+    el.style.opacity = String(Math.max(0.15, 1 - Math.abs(dx) / 260));
+  });
+  const up = e => {
+    if (!down || (e && e.pointerId !== id)) return;
+    down = false;
+    if (drag) {
+      el.classList.remove('drag');
+      const v = Math.abs(dx) / Math.max(1, Date.now() - t0);
+      if (Math.abs(dx) > 70 || (Math.abs(dx) > 24 && v > 0.55)) dismissToast(el, Math.sign(dx));
+      else { el.style.setProperty('--dx', '0px'); el.style.opacity = ''; }
+      setTimeout(() => { if (!el.matches(':hover')) resumeToasts(); }, 50);
+    } else if (e?.type === 'pointerup') { // a tap: spread the pile / gather it again
+      if (liveToasts().length > 1) setSpread(!spread); else resumeToasts();
+    } else resumeToasts();
+  };
+  el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
+  el.addEventListener('lostpointercapture', e => { if (down && drag) up(e); });
+}
+function wireToastRoot() {
+  if (toastRoot) return toastRoot;
+  toastRoot = $('#toasts'); if (!toastRoot) return null;
+  // progress bars (and anything else) added straight into the pile get placed too
+  new MutationObserver(() => layoutToasts()).observe(toastRoot, { childList: true });
+  // computers: rest the pointer on the pile to spread it out
+  toastRoot.addEventListener('pointerover', e => { if (e.pointerType === 'mouse') { clearTimeout(spreadT); pauseToasts(); if (!spread) spreadT = setTimeout(() => setSpread(true), 120); } });
+  toastRoot.addEventListener('pointerout', e => { if (e.pointerType === 'mouse' && !toastRoot.contains(e.relatedTarget)) { clearTimeout(spreadT); spreadT = setTimeout(() => { setSpread(false); resumeToasts(); }, 280); } });
+  // a tap anywhere else gathers a spread pile again
+  document.addEventListener('pointerdown', e => { if (spread && !toastRoot.contains(e.target)) setSpread(false); }, true);
+  addEventListener('resize', () => layoutToasts(), { passive: true });
+  return toastRoot;
+}
 on('toast', ({ msg, kind, action, ms }) => {
-  const root = $('#toasts'); if (!root) return;
+  const root = wireToastRoot(); if (!root) return;
   const el = document.createElement('div');
   el.className = 'toast ' + kind + (action ? ' has-act' : '');
-  const txt = document.createElement('span'); txt.textContent = msg; el.appendChild(txt);
+  el.setAttribute('role', 'status');
+  const txt = document.createElement('span'); txt.className = 'toast-msg'; txt.textContent = msg; el.appendChild(txt);
   const life = ms || (action ? 6500 : 3200);
-  let t1, t2;
-  const bye = () => { el.classList.add('out'); setTimeout(() => el.remove(), 350); };
   if (action) {
     const b = document.createElement('button');
     b.className = 'toast-act'; b.type = 'button'; b.textContent = action.label || 'Undo';
-    b.onclick = () => { clearTimeout(t1); clearTimeout(t2); bye(); try { action.fn(); } catch (e) { console.warn(e); } };
+    b.onclick = () => { dismissToast(el); try { action.fn(); } catch (e) { console.warn(e); } };
     el.appendChild(b);
   }
+  swipeToast(el);
   root.appendChild(el);
-  t1 = setTimeout(bye, life);
+  layoutToasts();
+  armToast(el, life);
 });
 // A toast with an "Undo" (or other) button
 const toastUndo = (msg, fn, label = 'Undo') => emit('toast', { msg, kind: 'info', action: { label, fn } });
 
 // ---------- Modal ----------
-function modal(html, { wide = false, onMount, locked = false, ownForms = false } = {}) {
+function modal(html, { wide = false, onMount, locked = false, ownForms = false, focus = true, cls = '' } = {}) {
   return new Promise(resolve => {
     const root = $('#modal-root');
     const wrap = document.createElement('div');
     wrap.className = 'modal-wrap';
-    wrap.innerHTML = `<div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true">${locked ? '' : `<button class="ib modal-x" data-close aria-label="Close">${icon('close')}</button>`}${html}</div>`;
+    wrap.innerHTML = `<div class="modal ${wide ? 'wide' : ''} ${cls}" role="dialog" aria-modal="true">${locked ? '' : `<button class="ib modal-x" data-close aria-label="Close">${icon('close')}</button>`}${html}</div>`;
     root.appendChild(wrap);
     const close = v => { wrap.classList.add('out'); setTimeout(() => wrap.remove(), 180); document.removeEventListener('keydown', key); resolve(v); };
     const key = e => { if (e.key === 'Escape' && !locked) close(null); };
@@ -384,12 +801,16 @@ function modal(html, { wide = false, onMount, locked = false, ownForms = false }
       close(o);
     });
     onMount?.(wrap.querySelector('.modal'), close);
-    setTimeout(() => wrap.querySelector('input:not([type=file]),button.primary')?.focus(), 50);
+    if (focus) setTimeout(() => wrap.querySelector('input:not([type=file]),button.primary')?.focus(), 50);
   });
 }
+// A name box (New playlist, Rename…): big text, big buttons, easy to hit on a phone
 async function promptText(title, value = '', label = 'Name', okText = 'Save') {
-  const r = await modal(`<h3>${esc(title)}</h3><form><label class="fld"><span>${esc(label)}</span><input name="v" value="${esc(value)}" required maxlength="100"></label>
-    <div class="modal-actions"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn primary">${esc(okText)}</button></div></form>`);
+  const r = await modal(`<h3>${esc(title)}</h3><form><label class="fld big-fld"><span>${esc(label)}</span><input name="v" value="${esc(value)}" required maxlength="100" autocomplete="off" enterkeyhint="done"></label>
+    <div class="modal-actions big-acts"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn primary">${esc(okText)}</button></div></form>`, {
+    cls: 'prompt-modal',
+    onMount: m => { const i = m.querySelector('input'); setTimeout(() => { try { i.focus(); i.select(); } catch { } }, 60); }
+  });
   return r ? r.v.trim() : null;
 }
 async function confirmBox(title, body, okText = 'Confirm', danger = false) {
@@ -410,7 +831,7 @@ function menu(anchor, items) {
   const back = document.createElement('div'); back.className = 'menu-back';
   root.append(back, m);
   const mobile = innerWidth < 700;
-  if (mobile) m.classList.add('sheet');
+  if (mobile) { m.classList.add('sheet'); m.insertAdjacentHTML('afterbegin', '<div class="sheet-grab" aria-hidden="true"></div>'); }
   else {
     const r = anchor.getBoundingClientRect();
     const mw = 260, mh = Math.min(m.scrollHeight, innerHeight - 20);
@@ -420,11 +841,43 @@ function menu(anchor, items) {
   return new Promise(resolve => {
     m.addEventListener('click', e => { const b = e.target.closest('button[data-k]'); if (b) { closeMenu(); resolve(b.dataset.k); } });
     back.addEventListener('click', () => { closeMenu(); resolve(null); });
+    // Phones: pull the sheet down to close it (from the handle, or anywhere once its list is scrolled to the top)
+    if (mobile) {
+      let y0 = null, dy = 0, t0 = 0, on = false;
+      const close = () => { m.style.transition = 'transform .18s ease-in'; m.style.transform = 'translateY(110%)'; back.style.opacity = '0'; setTimeout(() => { closeMenu(); resolve(null); }, 170); };
+      m.addEventListener('touchstart', e => { if (e.touches.length !== 1) return; y0 = e.touches[0].clientY; dy = 0; t0 = Date.now(); on = false; m.style.transition = 'none'; }, { passive: true });
+      m.addEventListener('touchmove', e => {
+        if (y0 === null) return;
+        dy = e.touches[0].clientY - y0;
+        if (!on) { if (dy > 6 && (m.scrollTop <= 0 || e.target.closest('.sheet-grab'))) on = true; else if (dy < -6) { y0 = null; return; } else return; }
+        if (e.cancelable) e.preventDefault();
+        m.style.transform = `translateY(${Math.max(0, dy)}px)`;
+        back.style.opacity = String(Math.max(0.2, 1 - dy / 400));
+      }, { passive: false });
+      m.addEventListener('touchend', () => {
+        if (y0 === null) return; y0 = null;
+        if (!on) return;
+        const v = dy / Math.max(1, Date.now() - t0);
+        if (dy > 90 || (dy > 30 && v > 0.5)) close();
+        else { m.style.transition = 'transform .2s cubic-bezier(.2,.8,.2,1)'; m.style.transform = ''; back.style.opacity = ''; }
+      }, { passive: true });
+    }
   });
 }
 function closeMenu() { const r = $('#menu-root'); if (r) r.innerHTML = ''; }
 
 // ---------- Filters (genre + release date + sort + text) ----------
+// Popularity score per song (app.js plugs in YouTube views & likes); -1 = not known yet
+let popOf = () => -1;
+const setPopularity = fn => { popOf = fn; };
+const yrOf = t => t.year || yearOf(t.releaseDate);
+// Year range: "From" and "To" (either can be left on Any); older saved multi-year picks become a range
+function yearRange(f) {
+  let a = +f.from || 0, b = +f.to || 0;
+  if (!a && !b && f.years?.length) { a = Math.min(...f.years); b = Math.max(...f.years); }
+  if (a && b && a > b) [a, b] = [b, a];
+  return [a, b];
+}
 function applyFilters(list, f) {
   let out = list;
   if (f.q) {
@@ -433,7 +886,8 @@ function applyFilters(list, f) {
   }
   if (f.genres?.length) out = out.filter(t => f.genres.includes(genreOf(t)));
   const y = t => t.year || yearOf(t.releaseDate);
-  if (f.years?.length) out = out.filter(t => f.years.includes(y(t)));
+  const [ya, yb] = yearRange(f);
+  if (ya || yb) out = out.filter(t => { const v = yrOf(t); return v && (!ya || v >= ya) && (!yb || v <= yb); });
   if (f.liked) out = out.filter(t => t.liked);
   if (f.offline) out = out.filter(t => t.localFileId);
   const by = {
@@ -443,8 +897,13 @@ function applyFilters(list, f) {
     artist: (a, b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title),
     newest: (a, b) => (b.releaseDate || String(y(b) || '')).localeCompare(a.releaseDate || String(y(a) || '')),
     oldest: (a, b) => (y(a) || 9999) - (y(b) || 9999) || (a.releaseDate || '').localeCompare(b.releaseDate || ''),
-    album: (a, b) => (a.album || '').localeCompare(b.album || '') || (a.trackNumber || 0) - (b.trackNumber || 0)
+    album: (a, b) => (a.album || '').localeCompare(b.album || '') || (a.trackNumber || 0) - (b.trackNumber || 0),
+    popular: null
   }[f.sort];
+  if (f.sort === 'popular') { // most → least; songs without numbers yet keep their order at the bottom
+    const sc = new Map(out.map(t => [t.id, popOf(t.id)]));
+    return [...out].sort((a, b) => sc.get(b.id) - sc.get(a.id));
+  }
   if (by) out = [...out].sort(by);
   return out;
 }
@@ -459,37 +918,45 @@ function filterBar(f, tracks, { showSort = true, keepOrder = false, likedSort = 
   const ym = new Map();
   for (const t of tracks) { const y = t.year || yearOf(t.releaseDate); if (y) ym.set(y, (ym.get(y) || 0) + 1); }
   const years = [...ym.entries()].sort((a, b) => b[0] - a[0]);
-  const active = (f.genres?.length || 0) + (f.years?.length || 0) + (f.liked ? 1 : 0) + (f.offline ? 1 : 0);
+  const [ya, yb] = yearRange(f);
+  const active = (f.genres?.length || 0) + (ya || yb ? 1 : 0) + (f.liked ? 1 : 0) + (f.offline ? 1 : 0);
+  const yAsc = years.map(([y]) => y).sort((a, b) => a - b);
+  // Sort options open as an on-screen panel, just like Filters (no system picker)
+  const sortOpts = [...(keepOrder ? [['', 'Custom order']] : []), ...(likedSort ? [['liked', 'Recently liked']] : []),
+    ['added', 'Recently added'], ['title', 'Title'], ['artist', 'Artist'], ['album', 'Album'], ['popular', 'Most popular'], ['newest', 'Year: newest'], ['oldest', 'Year: oldest']];
+  const curSort = sortOpts.find(([v]) => v === (f.sort || '')) || sortOpts.find(([v]) => v === 'added');
   return `<div class="filters">
     <div class="filter-top">
-      <div class="fsearch"><label class="searchbox sm">${icon('search')}<input data-f="q" placeholder="Filter songs" value="${esc(f.q || '')}" enterkeyhint="search" aria-label="Filter songs"></label>
+      <div class="fsearch"><label class="searchbox sm">${icon('search')}<input data-f="q" placeholder="Filter songs" value="${esc(f.q || '')}" enterkeyhint="search" aria-label="Filter songs"><button type="button" class="sb-x" data-act="sb-x" aria-label="Clear" title="Clear" tabindex="-1">${icon('close')}</button></label>
         <button class="round-search" data-act="filter-go" aria-label="Search these songs" title="Search">${icon('search')}</button></div>
       <div class="fctl"><button class="chip ${f.open ? 'on' : ''}" data-act="toggle-filters">${icon('filter')}Filters${active ? ` <b>${active}</b>` : ''}</button>
-      ${showSort ? `<select data-f="sort" class="select" aria-label="Sort">
-        ${keepOrder ? `<option value="" ${!f.sort ? 'selected' : ''}>Custom order</option>` : ''}
-        ${likedSort ? `<option value="liked" ${f.sort === 'liked' ? 'selected' : ''}>Recently liked</option>` : ''}
-        ${[['added', 'Recently added'], ['title', 'Title'], ['artist', 'Artist'], ['album', 'Album'], ['newest', 'Year: newest'], ['oldest', 'Year: oldest']]
-          .map(([v, l]) => `<option value="${v}" ${f.sort === v ? 'selected' : ''}>${l}</option>`).join('')}
-      </select>` : ''}</div>
+      ${showSort ? `<button class="chip sort-chip ${f.sortOpen ? 'on' : ''}" data-act="toggle-sort" aria-expanded="${!!f.sortOpen}" aria-label="Sort: ${esc(curSort[1])}"><span class="sort-lbl">${esc(curSort[1])}</span>${icon('down')}</button>` : ''}</div>
     </div>
-    ${f.open ? `<div class="filter-panel">
+    ${showSort && f.sortOpen ? `<div class="filter-panel sort-panel"><div class="fp-sec"><div class="fp-h">Sort by</div><div class="chips">
+      ${sortOpts.map(([v, l]) => `<button class="chip ${curSort[0] === v ? 'on' : ''}" data-act="f-sort" data-v="${v}" aria-pressed="${curSort[0] === v}">${curSort[0] === v ? icon('check') : ''}${esc(l)}</button>`).join('')}
+    </div></div></div>` : ''}
+    ${f.open ? `<div class="filter-panel has-clear">
+      <button class="fp-clear" data-act="f-clear" ${active || f.q ? '' : 'disabled'} aria-label="Clear all filters">${icon('close')}Clear all</button>
       <div class="fp-sec"><div class="fp-h">Top genres</div><div class="chips">
         ${genres.length ? genres.map(([g, n]) => `<button class="chip ${f.genres?.includes(g) ? 'on' : ''}" data-act="f-genre" data-g="${esc(g)}">${esc(g)} <small>${n}</small></button>`).join('') : '<span class="muted">Genres appear as songs get matched.</span>'}
       </div></div>
-      ${years.length ? `<div class="fp-sec"><div class="fp-h">Year <span class="fp-note">pick one or more</span></div>
-        <div class="chips years-chips">${years.map(([y, n]) => `<button class="chip ${f.years?.includes(y) ? 'on' : ''}" data-act="f-year" data-y="${y}" aria-pressed="${!!f.years?.includes(y)}">${y} <small>${n}</small></button>`).join('')}</div>
+      ${years.length ? `<div class="fp-sec"><div class="fp-h">Year</div>
+        <div class="year-range">
+          <label class="yr"><span>From</span><select class="select" data-f="from" aria-label="From year"><option value="">Any</option>${yAsc.map(y => `<option value="${y}" ${ya === y ? 'selected' : ''}>${y}</option>`).join('')}</select></label>
+          <span class="yr-dash" aria-hidden="true">–</span>
+          <label class="yr"><span>To</span><select class="select" data-f="to" aria-label="To year"><option value="">Any</option>${yAsc.map(y => `<option value="${y}" ${yb === y ? 'selected' : ''} ${ya && y < ya ? 'disabled' : ''}>${y}</option>`).join('')}</select></label>
+        </div>
       </div>` : ''}
       <div class="fp-sec"><div class="chips">
         <button class="chip ${f.liked ? 'on' : ''}" data-act="f-flag" data-k="liked">${icon('heart')}Liked only</button>
         <button class="chip ${f.offline ? 'on' : ''}" data-act="f-flag" data-k="offline">${icon('offline')}Offline only</button>
-        ${active ? '<button class="chip ghost" data-act="f-clear">Clear all</button>' : ''}
       </div></div>
     </div>` : ''}
   </div>`;
 }
 
 function empty(title, body, cta = '') {
-  return `<div class="empty"><img src="icons/icon-192.png" alt="" class="empty-bolt"><h3>${title}</h3><p class="muted">${body}</p>${cta}</div>`;
+  return `<div class="empty"><img src="${logoSrc()}" alt="" class="empty-bolt"><h3>${title}</h3><p class="muted">${body}</p>${cta}</div>`;
 }
 
 // Liked Songs cover: a proper, full-size heart
@@ -497,10 +964,10 @@ const likedCover = (cls = '') => `<div class="cover liked-cover heart-cover ${cl
 
 // Big, centered, animated loader
 function loader(text = '', cls = '') {
-  return `<div class="bz-loader ${cls}" role="status" aria-live="polite"><div class="bz-orb"><span></span><span></span><span></span><img src="icons/icon-192.png" alt=""></div>${text ? `<p>${esc(text)}</p>` : ''}</div>`;
+  return `<div class="bz-loader ${cls}" role="status" aria-live="polite"><div class="bz-orb"><span></span><span></span><span></span><img src="${logoSrc()}" alt=""></div>${text ? `<p>${esc(text)}</p>` : ''}</div>`;
 }
 
-return { icon, sized, cover, trackRow, card, toastUndo, modal, promptText, confirmBox, menu, closeMenu, applyFilters, filterBar, empty, likedCover, loader };
+return { icon, THEMES, currentTheme, logoSrc, themeVars, applyTheme, sized, cover, trackRow, card, toastUndo, modal, promptText, confirmBox, menu, closeMenu, setPopularity, yearRange, applyFilters, filterBar, empty, likedCover, loader };
 })();
 // ---------- meta.js ----------
 const __m_meta = (() => {
@@ -596,11 +1063,14 @@ async function call(path, params, { bg = false, ttl = DAY } = {}) {
 
 // ---------- Deezer (covers + artist photos; generous limits, still spaced politely) ----------
 let dzLast = 0;
-async function deezer(path, params, ttl = 7 * DAY) {
+async function deezer(path, params, ttl = 7 * DAY, urgent = false) {
   const url = `https://api.deezer.com/${path}?${new URLSearchParams({ ...params, output: 'jsonp' })}`;
   return cached('dz:' + url, ttl, async () => {
-    const wait = dzLast + 150 - Date.now(); dzLast = Math.max(Date.now(), dzLast + 150);
-    if (wait > 0) await sleep(wait);
+    // Background lookups are paced; something you're looking at right now skips the line.
+    if (!urgent) {
+      const wait = dzLast + 150 - Date.now(); dzLast = Math.max(Date.now(), dzLast + 150);
+      if (wait > 0) await sleep(wait);
+    }
     const d = await jsonp(url, 8000);
     if (d?.error) throw new Error(d.error.message || 'Deezer error');
     return d?.data || [];
@@ -619,11 +1089,33 @@ function songFromDeezer(r) {
 async function deezerSearchSongs(q, limit = 20) { return (await deezer('search', { q, limit }, DAY)).filter(r => r.type === 'track' || r.title).map(songFromDeezer); }
 async function deezerSearchArtists(q, limit = 8) { return (await deezer('search/artist', { q, limit }, DAY)).map(a => ({ name: a.name, itunesArtistId: null, genre: '', picture: a.picture_xl || a.picture_big || '' })); }
 async function deezerArtistTop(name, limit = 10) {
-  const res = await deezer('search/artist', { q: mainArtist(name), limit: 5 }, 14 * DAY);
+  const res = await deezer('search/artist', { q: mainArtist(name), limit: 5 }, 14 * DAY, true);
   const k = norm(mainArtist(name));
   const a = res.find(r => norm(r.name) === k) || res[0];
   if (!a) return [];
-  return (await deezer(`artist/${a.id}/top`, { limit }, DAY)).map(songFromDeezer);
+  return (await deezer(`artist/${a.id}/top`, { limit }, DAY, true)).map(songFromDeezer);
+}
+// ---------- BAZINGA! mix helpers (Deezer: fast, no key) ----------
+// Deezer's own genre list, matched to BAZINGA!'s broad genres by name
+const DZ_GENRE = { 'Hip-Hop/Rap': /rap|hip/i, 'R&B': /r&b|rnb/i, Soul: /soul|funk/i, Afrobeats: /africa/i, Latin: /latin/i, Reggae: /reggae/i, Pop: /^pop$/i,
+  Rock: /^rock$/i, Electronic: /electro|dance/i, Country: /country/i, Jazz: /jazz/i, Blues: /blues/i, Classical: /classical/i, Metal: /metal/i,
+  Folk: /folk/i, Gospel: /christ|gospel/i, 'K-Pop': /asia|k-?pop/i, Soundtrack: /film|game/i, Kids: /kid/i, World: /world|arab|indian|brazil/i };
+async function deezerGenreId(name) {
+  const re = DZ_GENRE[name]; if (!re) return null;
+  const list = await deezer('genre', {}, 30 * DAY, true).catch(() => []);
+  return list.find(g => g.id && re.test(g.name))?.id ?? null;
+}
+// Top songs in a genre right now
+async function deezerGenreTop(name, limit = 40) {
+  const id = await deezerGenreId(name); if (id == null) return [];
+  return (await deezer(`chart/${id}/tracks`, { limit }, DAY, true).catch(() => [])).map(songFromDeezer);
+}
+// Most popular artists in a genre (for the "pick your favourites" prompt)
+async function deezerGenreArtists(name, limit = 10) {
+  const id = await deezerGenreId(name); if (id == null) return [];
+  let res = await deezer(`chart/${id}/artists`, { limit }, 3 * DAY, true).catch(() => []);
+  if (!res.length) res = await deezer(`genre/${id}/artists`, {}, 3 * DAY, true).catch(() => []);
+  return res.slice(0, limit).map(a => ({ name: a.name, picture: a.picture_xl || a.picture_big || a.picture_medium || '' }));
 }
 async function deezerCover(t) {
   const q = `artist:"${mainArtist(t.artist)}" track:"${String(t.title).replace(/\s*[\(\[].*?[\)\]]/g, '')}"`;
@@ -633,15 +1125,24 @@ async function deezerCover(t) {
   const hit = res.find(r => norm(r.artist?.name).includes(na) || na.includes(norm(r.artist?.name))) || null;
   return hit ? { artwork: hit.album?.cover_xl || hit.album?.cover_big || '', album: hit.album?.title || '', durationMs: (hit.duration || 0) * 1000 } : null;
 }
+// Artist photos: remembered on the device (instant on every later visit), looked up from Deezer once.
 const picMem = new Map();
-async function artistPicture(name) {
+let picStore = {};
+try { picStore = JSON.parse(localStorage.getItem('bz_apic') || '{}') || {}; } catch { }
+const savePics = (() => { let t; return () => { clearTimeout(t); t = setTimeout(() => { try { localStorage.setItem('bz_apic', JSON.stringify(picStore)); } catch { } }, 800); }; })();
+// Known photo for this artist right now (no waiting), or '' / undefined if not looked up yet
+function artistPictureNow(name) { const k = norm(name); return k ? picStore[k] : ''; }
+async function artistPicture(name, urgent = false) {
   const k = norm(name); if (!k) return '';
+  if (typeof picStore[k] === 'string' && picStore[k]) return picStore[k];
   if (picMem.has(k)) return picMem.get(k);
-  const p = deezer('search/artist', { q: mainArtist(name), limit: 3 }, 14 * DAY).then(res => {
+  const p = deezer('search/artist', { q: mainArtist(name), limit: 3 }, 14 * DAY, urgent).then(res => {
     const a = res.find(r => norm(r.name) === k) || res[0];
-    const pic = a?.picture_xl || a?.picture_big || '';
-    return /\/artist\/\/|images\/artist\/?$/.test(pic) ? '' : pic; // Deezer's blank placeholder
-  }).catch(() => '');
+    let pic = a?.picture_xl || a?.picture_big || '';
+    if (/\/artist\/\/|images\/artist\/?$/.test(pic)) pic = ''; // Deezer's blank placeholder
+    if (pic) { picStore[k] = pic; savePics(); }
+    return pic;
+  }).catch(() => { picMem.delete(k); return ''; });
   picMem.set(k, p);
   return p;
 }
@@ -707,7 +1208,7 @@ async function albumTracks(itunesAlbumId) {
 async function artistAlbums(itunesArtistId, o) {
   const res = await call('lookup', { id: itunesArtistId, entity: 'album', limit: 200 }, { ttl: 3 * DAY, ...o });
   const seen = new Set();
-  return res.filter(r => r.wrapperType === 'collection' && r.collectionType === 'Album').map(albumFromItunes)
+  return res.filter(r => r.wrapperType === 'collection' && r.collectionType === 'Album').map((r, i) => ({ ...albumFromItunes(r), rank: i })) // rank = Apple's own order (roughly most popular first)
     .filter(a => { const k = norm(a.title); if (seen.has(k)) return false; seen.add(k); return true; })
     .sort((a, b) => (b.releaseDate || '').localeCompare(a.releaseDate || ''));
 }
@@ -759,7 +1260,7 @@ function firstFull(list) {
   });
 }
 
-return { setCountry, backgroundBusy, deezerSearchSongs, deezerSearchArtists, deezerArtistTop, deezerCover, artistPicture, art, songFromItunes, albumFromItunes, searchSongs, searchAlbums, searchArtists, albumTracks, artistAlbums, artistTopSongs, artistLatest, findArtistId, matchTrack, findAlbum, withTimeout, firstFull };
+return { setCountry, backgroundBusy, deezerSearchSongs, deezerSearchArtists, deezerArtistTop, deezerGenreId, deezerGenreTop, deezerGenreArtists, deezerCover, artistPictureNow, artistPicture, art, songFromItunes, albumFromItunes, searchSongs, searchAlbums, searchArtists, albumTracks, artistAlbums, artistTopSongs, artistLatest, findArtistId, matchTrack, findAlbum, withTimeout, firstFull };
 })();
 // ---------- store.js ----------
 const __m_store = (() => {
@@ -775,7 +1276,14 @@ const lib = {
 };
 
 const changed = debounce(() => emit('library'), 120);
-const notify = (why = 'change') => { changed(); emit('dirty', why); };
+// Library version: bumped on every change, so derived lists (artists, genres, albums…) are worked out
+// once per change instead of on every screen draw — that matters with big libraries.
+let ver = 0;
+const bump = () => { ver++; };
+const version = () => ver;
+const memo = new Map(); // name -> [version, value]
+function cached(name, fn) { const m = memo.get(name); if (m && m[0] === ver) return m[1]; const v = fn(); memo.set(name, [ver, v]); return v; }
+const notify = (why = 'change') => { ver++; changed(); emit('dirty', why); };
 
 // ---- deletion markers, used when syncing between devices ----
 let tomb = { t: {}, p: {}, a: {} };
@@ -791,7 +1299,8 @@ async function load() {
   lib.tracks = new Map(t.map(x => [x.id, x]));
   lib.albums = new Map(a.map(x => [x.id, x]));
   lib.playlists = new Map(p.map(x => [x.id, x]));
-  await migrateArtists();
+  ver++;
+  await migrateArtists(); ver++;
   // Liked songs from before "recently liked" ordering existed: use when they were added
   const fix = [];
   for (const t of lib.tracks.values()) if (t.liked && !t.likedAt) { t.likedAt = t.addedAt || 1; fix.push(t); }
@@ -860,7 +1369,8 @@ function remember(t) {
   if (!lib.tracks.has(t.id)) lib.tracks.set(t.id, { ...t, transient: true });
   return lib.tracks.get(t.id);
 }
-const saved = () => [...lib.tracks.values()].filter(t => !t.transient);
+const savedList = () => cached('saved', () => { const out = []; for (const t of lib.tracks.values()) if (!t.transient) out.push(t); return out; });
+const saved = () => savedList().slice();
 
 async function updateTrack(id, patch, { quiet = false } = {}) {
   const t = lib.tracks.get(id); if (!t) return;
@@ -868,7 +1378,7 @@ async function updateTrack(id, patch, { quiet = false } = {}) {
   if ('liked' in patch && !!patch.liked !== !!t.liked) patch.likeTs = Date.now();
   patch.updatedAt = Date.now();
   if (t.transient) { Object.assign(t, patch); await upsertTracks([t]); return; }
-  Object.assign(t, patch);
+  Object.assign(t, patch); ver++;
   if (quiet) { emit('dirty', 'track'); await db.put('tracks', t); return; }
   await db.put('tracks', t);
   notify('track');
@@ -889,23 +1399,33 @@ async function toggleLike(id) {
   return setLiked(id, !(t.liked && !t.transient));
 }
 
-function isReferenced(id) {
-  const t = lib.tracks.get(id);
-  if (!t) return false;
-  if (t.liked || t.localFileId) return true;
-  for (const p of lib.playlists.values()) if (p.trackIds.includes(id)) return true;
-  for (const a of lib.albums.values()) if (a.trackIds?.includes(id)) return true;
-  return false;
+// Every song some playlist or album uses (built once per clean-up, not once per song)
+function referencedIds() {
+  const s = new Set();
+  for (const p of lib.playlists.values()) for (const id of p.trackIds) s.add(id);
+  for (const a of lib.albums.values()) for (const id of a.trackIds || []) s.add(id);
+  return s;
 }
 async function gc(ids) {
-  for (const id of ids) if (!isReferenced(id)) { lib.tracks.delete(id); await db.del('tracks', id); await markDeleted('t', id); }
+  if (!ids?.length) return;
+  const used = referencedIds(), gone = [];
+  for (const id of new Set(ids)) {
+    const t = lib.tracks.get(id);
+    if (!t || t.liked || t.localFileId || used.has(id)) continue;
+    lib.tracks.delete(id); gone.push(id); tomb.t[id] = Date.now();
+  }
+  if (!gone.length) return;
+  ver++;
+  await delTracks(gone);
+  await kv.set('tombstones', tomb);
 }
+const delTracks = ids => db.delMany('tracks', ids);
 
 async function deleteTrack(id) {
   const t = lib.tracks.get(id);
   if (t?.localFileId) await db.del('files', t.localFileId);
   for (const p of lib.playlists.values()) {
-    if (p.trackIds.includes(id)) { p.trackIds = p.trackIds.filter(x => x !== id); await db.put('playlists', p); }
+    if (p.trackIds.includes(id)) { p.trackIds = p.trackIds.filter(x => x !== id); p.updatedAt = Date.now(); await db.put('playlists', p); }
   }
   for (const a of lib.albums.values()) {
     if (a.trackIds?.includes(id)) { a.trackIds = a.trackIds.filter(x => x !== id); await db.put('albums', a); }
@@ -923,7 +1443,12 @@ async function createPlaylist(name, trackIds = [], extra = {}) {
   notify('playlist');
   return p;
 }
-async function savePlaylist(p) { p.updatedAt = Date.now(); lib.playlists.set(p.id, p); await db.put('playlists', p); notify('playlist'); }
+// quiet: the screen already shows the change (e.g. a drag to reorder), so don't redraw the page
+async function savePlaylist(p, { quiet = false } = {}) {
+  p.updatedAt = Date.now(); lib.playlists.set(p.id, p); ver++;
+  await db.put('playlists', p);
+  if (quiet) emit('dirty', 'playlist'); else notify('playlist');
+}
 async function addToPlaylist(pid, ids) {
   const p = lib.playlists.get(pid); if (!p) return 0;
   const before = p.trackIds.length;
@@ -939,6 +1464,32 @@ async function removeFromPlaylist(pid, id) {
   await savePlaylist(p); await gc([id]);
   return { pid, id, index, snapshot };
 }
+// Take several songs out of a playlist at once (undo with undoRemoveMany)
+async function removeManyFromPlaylist(pid, ids, opts) {
+  const p = lib.playlists.get(pid); if (!p) return null;
+  const drop = new Set(ids), removed = [];
+  p.trackIds.forEach((id, index) => { if (drop.has(id)) removed.push({ id, index, snapshot: lib.tracks.get(id) ? { ...lib.tracks.get(id) } : null }); });
+  if (!removed.length) return { pid, removed };
+  p.trackIds = p.trackIds.filter(x => !drop.has(x));
+  await savePlaylist(p, opts); await gc(removed.map(r => r.id));
+  return { pid, removed };
+}
+async function undoRemoveMany(r, opts) {
+  const p = r && lib.playlists.get(r.pid); if (!p) return;
+  const back = r.removed.filter(x => !lib.tracks.has(x.id) && x.snapshot).map(x => x.snapshot);
+  if (back.length) await upsertTracks(back);
+  for (const x of [...r.removed].sort((a, b) => a.index - b.index)) if (!p.trackIds.includes(x.id)) p.trackIds.splice(Math.min(x.index, p.trackIds.length), 0, x.id);
+  await savePlaylist(p, opts);
+}
+// Move one song to a new spot in a playlist (custom order)
+async function moveInPlaylist(pid, id, toIndex, opts = { quiet: true }) {
+  const p = lib.playlists.get(pid); if (!p) return;
+  const from = p.trackIds.indexOf(id); if (from < 0) return;
+  const ids = p.trackIds.slice(); ids.splice(from, 1);
+  ids.splice(Math.max(0, Math.min(toIndex, ids.length)), 0, id);
+  p.trackIds = ids;
+  await savePlaylist(p, opts);
+}
 // Undo for removeFromPlaylist: put the song back exactly where it was
 async function undoRemoveFromPlaylist(r) {
   if (!r) return;
@@ -946,6 +1497,14 @@ async function undoRemoveFromPlaylist(r) {
   if (!lib.tracks.has(r.id) && r.snapshot) await upsertTracks([r.snapshot]);
   if (!p.trackIds.includes(r.id)) p.trackIds.splice(Math.max(0, Math.min(r.index, p.trackIds.length)), 0, r.id);
   await savePlaylist(p);
+}
+// Swap a playlist's songs for new ones (the BAZINGA! mix), cleaning up songs nothing else uses
+async function replacePlaylistTracks(pid, ids) {
+  const p = lib.playlists.get(pid); if (!p) return;
+  const old = p.trackIds;
+  p.trackIds = [...new Set(ids)];
+  await savePlaylist(p);
+  await gc(old.filter(id => !p.trackIds.includes(id) && lib.tracks.get(id)?.mix));
 }
 async function deletePlaylist(pid) {
   const p = lib.playlists.get(pid); if (!p) return;
@@ -970,9 +1529,10 @@ async function removeAlbum(id) {
 }
 
 // ---------- Derived views ----------
-function artists() {
+const artists = () => cached('artists', artistsNow).slice();
+function artistsNow() {
   const m = new Map();
-  for (const t of saved()) {
+  for (const t of savedList()) {
     const names = t.artists?.length ? t.artists : [mainArtist(t.artist)];
     for (const name of names) {
       const k = norm(name); if (!k) continue;
@@ -987,16 +1547,18 @@ function artists() {
   return [...m.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function genres() {
+const genres = () => cached('genres', genresNow).slice();
+function genresNow() {
   const m = new Map();
-  for (const t of saved()) { const g = genreOf(t); if (g) m.set(g, (m.get(g) || 0) + 1); }
+  for (const t of savedList()) { const g = genreOf(t); if (g) m.set(g, (m.get(g) || 0) + 1); }
   return [...m.entries()].sort((a, b) => b[1] - a[1]);
 }
 
 // Albums the user has songs from but hasn't explicitly saved
-function implicitAlbums() {
+const implicitAlbums = () => cached('implicitAlbums', implicitNow).slice();
+function implicitNow() {
   const m = new Map();
-  for (const t of saved()) {
+  for (const t of savedList()) {
     if (!t.album) continue;
     const id = t.albumId || albumKey(t.artist, t.album);
     if (lib.albums.has(id)) continue;
@@ -1025,7 +1587,7 @@ function queueEnrich(list) {
   runEnrich(); runCovers();
 }
 async function patchTrack(t, patch) {
-  Object.assign(t, patch);
+  Object.assign(t, patch); ver++;
   await db.put('tracks', t);
   if (patch.artwork) emit('track-art', { id: t.id, artwork: patch.artwork });
   emit('dirty', 'enrich'); // backups only; no full re-render while browsing
@@ -1081,7 +1643,7 @@ async function coverFromVideo(id, vid) {
   await patchTrack(t, { artwork });
 }
 
-return { lib, notify, tombstones, setTombstones, load, upsertTracks, remember, saved, updateTrack, setLiked, toggleLike, deleteTrack, createPlaylist, savePlaylist, addToPlaylist, removeFromPlaylist, undoRemoveFromPlaylist, deletePlaylist, saveAlbum, removeAlbum, artists, genres, implicitAlbums, setEnrich, enrichPending, queueEnrich, coverFromVideo };
+return { lib, bump, version, notify, tombstones, setTombstones, load, upsertTracks, remember, saved, updateTrack, setLiked, toggleLike, deleteTrack, createPlaylist, savePlaylist, addToPlaylist, removeFromPlaylist, removeManyFromPlaylist, undoRemoveMany, moveInPlaylist, undoRemoveFromPlaylist, replacePlaylistTracks, deletePlaylist, saveAlbum, removeAlbum, artists, genres, implicitAlbums, setEnrich, enrichPending, queueEnrich, coverFromVideo };
 })();
 // ---------- youtube.js ----------
 const __m_youtube = (() => {
@@ -1116,6 +1678,20 @@ const pool = new Map(); // base -> {kind, ok, fail, ms, badUntil, last, busy}
 function addServer(kind, base) { if (!pool.has(base)) pool.set(base, { kind, ok: 0, fail: 0, ms: 2500, badUntil: 0, last: 0, busy: 0 }); }
 FALLBACK_INVIDIOUS.forEach(b => addServer('inv', b));
 FALLBACK_PIPED.forEach(b => addServer('piped', b));
+// Remember which servers were fast (and which were down) between visits, so the very first song
+// of a session goes straight to a server that works instead of waiting on dead ones.
+try {
+  const saved = JSON.parse(localStorage.getItem('bz_yt_pool') || '{}');
+  for (const [b, v] of Object.entries(saved)) { addServer(v.kind || 'inv', b); Object.assign(pool.get(b), { ok: v.ok || 0, fail: v.fail || 0, ms: v.ms || 2500, badUntil: v.badUntil || 0 }); }
+} catch { }
+let poolSaveT = 0;
+function savePool() {
+  clearTimeout(poolSaveT);
+  poolSaveT = setTimeout(() => {
+    const o = {}; for (const [b, v] of pool) if (v.ok || v.fail) o[b] = { kind: v.kind, ok: Math.min(v.ok, 50), fail: v.fail, ms: Math.round(v.ms), badUntil: v.badUntil };
+    try { localStorage.setItem('bz_yt_pool', JSON.stringify(o)); } catch { }
+  }, 1000);
+}
 
 async function fetchJSON(url, ms = 7000) {
   const ctl = new AbortController();
@@ -1157,8 +1733,9 @@ function record(base, ok, ms, rate) {
   const s = pool.get(base); if (!s) return;
   if (ok) { s.ok++; s.fail = Math.max(0, s.fail - 1); s.ms = s.ms * 0.6 + ms * 0.4; }
   else { s.fail++; if (rate || s.fail >= 2) s.badUntil = Date.now() + 10 * 60e3; }
+  savePool();
 }
-async function hit(base, q) {
+async function hit(base, q, ms = 7000) {
   const s = pool.get(base);
   const wait = s.last + MIN_GAP - Date.now();
   s.last = Math.max(Date.now(), s.last + MIN_GAP);
@@ -1166,7 +1743,7 @@ async function hit(base, q) {
   s.busy++;
   const t0 = performance.now();
   try {
-    const r = s.kind === 'inv' ? await searchInvidious(base, q) : await searchPiped(base, q);
+    const r = s.kind === 'inv' ? await searchInvidious(base, q, ms) : await searchPiped(base, q, ms);
     record(base, true, performance.now() - t0);
     return r;
   } catch (e) { record(base, false, 0, e.rate); throw e; }
@@ -1174,23 +1751,115 @@ async function hit(base, q) {
 }
 
 // Normalised result: {id, title, author, seconds, views}
+const isoSecs = d => { const m = /PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/.exec(d || ''); return m ? (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0) : 0; };
 async function searchViaKey(q, key = settings.ytKey) {
   const u = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=12&q=${encodeURIComponent(q)}&key=${encodeURIComponent(key)}`;
   const d = await fetchJSON(u);
-  return (d.items || []).map(i => ({ id: i.id.videoId, title: decodeEntities(i.snippet.title), author: i.snippet.channelTitle, seconds: 0 }));
+  const out = (d.items || []).map(i => ({ id: i.id.videoId, title: decodeEntities(i.snippet.title), author: i.snippet.channelTitle, seconds: 0, views: 0 }));
+  // views + length for all of them in one cheap call, so "most played" and length checks work with a key too
+  if (out.length) try {
+    const v = await fetchJSON(`https://www.googleapis.com/youtube/v3/videos?part=statistics,contentDetails&id=${out.map(r => r.id).join(',')}&key=${encodeURIComponent(key)}`, 5000);
+    const by = new Map((v.items || []).map(i => [i.id, i]));
+    for (const r of out) { const i = by.get(r.id); if (i) { r.views = +i.statistics?.viewCount || 0; r.seconds = isoSecs(i.contentDetails?.duration); } }
+  } catch { }
+  return out;
 }
-async function searchInvidious(base, q) {
-  const d = await fetchJSON(`${base}/api/v1/search?type=video&q=${encodeURIComponent(q)}&fields=type,videoId,title,author,lengthSeconds,viewCount`);
+async function searchInvidious(base, q, ms) {
+  const d = await fetchJSON(`${base}/api/v1/search?type=video&q=${encodeURIComponent(q)}&fields=type,videoId,title,author,lengthSeconds,viewCount`, ms);
   return d.filter(v => v.type === 'video').map(v => ({ id: v.videoId, title: v.title, author: v.author, seconds: v.lengthSeconds || 0, views: v.viewCount || 0 }));
 }
-async function searchPiped(base, q) {
-  const d = await fetchJSON(`${base}/search?filter=videos&q=${encodeURIComponent(q)}`);
+async function searchPiped(base, q, ms) {
+  const d = await fetchJSON(`${base}/search?filter=videos&q=${encodeURIComponent(q)}`, ms);
   return (d.items || []).filter(v => v.url?.includes('watch')).map(v => ({
     id: new URL(v.url, 'https://x.y').searchParams.get('v'), title: v.title, author: (v.uploaderName || '').replace(/\s*-\s*Topic$/, ' - Topic'), seconds: v.duration || 0, views: v.views || 0
   }));
 }
+// Another keyless route that doesn't depend on the Invidious/Piped servers (which some networks —
+// e.g. Safari's iCloud Private Relay — get blocked by): read YouTube's own results page through a
+// free public CORS relay, and take the video list out of it. Several relays race; first answer wins.
+const PROXIES = [
+  u => 'https://corsproxy.io/?url=' + encodeURIComponent(u),
+  u => 'https://api.allorigins.win/raw?url=' + encodeURIComponent(u),
+  u => 'https://api.codetabs.com/v1/proxy/?quest=' + encodeURIComponent(u)
+];
+const proxyBad = new Map(); // index -> rested until
+const secs = t => String(t || '').split(':').reduce((a, b) => a * 60 + (+b || 0), 0);
+function videosFromYtData(data) {
+  const out = [], seen = new Set();
+  const walk = o => {
+    if (!o || typeof o !== 'object' || out.length >= 25) return;
+    if (Array.isArray(o)) { for (const x of o) walk(x); return; }
+    const v = o.videoRenderer;
+    if (v?.videoId && !seen.has(v.videoId)) {
+      seen.add(v.videoId);
+      out.push({
+        id: v.videoId,
+        title: (v.title?.runs || []).map(r => r.text).join('') || v.title?.simpleText || '',
+        author: (v.ownerText?.runs || v.longBylineText?.runs || [])[0]?.text || '',
+        seconds: secs(v.lengthText?.simpleText),
+        views: +String(v.viewCountText?.simpleText || '').replace(/\D/g, '') || 0
+      });
+      return;
+    }
+    for (const k in o) walk(o[k]);
+  };
+  walk(data);
+  return out;
+}
+async function proxySearch(q, ms = 8000) {
+  const url = 'https://www.youtube.com/results?hl=en&gl=US&search_query=' + encodeURIComponent(q) + '&sp=EgIQAQ%253D%253D';
+  const now = Date.now();
+  const tries = PROXIES.map((mk, i) => (async () => {
+    if ((proxyBad.get(i) || 0) > now) throw new Error('rested');
+    const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms);
+    try {
+      const r = await fetch(mk(url), { signal: ctl.signal });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const html = await r.text();
+      const m = html.match(/ytInitialData\s*=\s*(\{.+?\})\s*;\s*<\/script>/s);
+      if (!m) throw new Error('no data');
+      const list = videosFromYtData(JSON.parse(m[1]));
+      if (!list.length) throw new Error('empty');
+      return list;
+    } catch (e) { proxyBad.set(i, Date.now() + 5 * 60e3); throw e; }
+    finally { clearTimeout(t); }
+  })());
+  return Promise.any(tries).catch(() => { throw new Error('proxy search failed'); });
+}
 function decodeEntities(s) { const t = document.createElement('textarea'); t.innerHTML = s; return t.value; }
 
+// Fast path for a song you just tapped: ask the best server, and if it hasn't answered within a
+// moment, ask the next one too (and so on) — the first good answer wins. A slow or dead server
+// never holds the music up. The app's backup key joins in only if the free servers are all slow.
+function raceSearch(q, order) {
+  return new Promise((resolve, reject) => {
+    let i = 0, pending = 0, done = false, timer = 0, keyTimer = 0, proxyTimer = 0, proxyDone = false;
+    const win = r => { done = true; clearTimeout(timer); clearTimeout(keyTimer); clearTimeout(proxyTimer); resolve(r); };
+    const giveUp = () => { if (!done && !pending && i >= order.length && proxyDone) { done = true; clearTimeout(keyTimer); reject(new Error('none')); } };
+    // If the free servers haven't answered quickly (or all look down), YouTube's own page joins the race
+    const anyGood = order.slice(0, 3).some(b => { const st = pool.get(b); return st && st.ok && st.fail < 2; });
+    proxyTimer = setTimeout(() => {
+      if (done) return; pending++;
+      proxySearch(q).then(r => { pending--; proxyDone = true; if (!done && r.length) win(r); else giveUp(); }, () => { pending--; proxyDone = true; giveUp(); });
+    }, anyGood ? 2200 : 300);
+    const launch = () => {
+      clearTimeout(timer);
+      if (done) return;
+      if (i >= order.length) { giveUp(); return; }
+      const base = order[i++], st = pool.get(base); pending++;
+      hit(base, q, 5000).then(r => { pending--; if (done) return; if (r.length) win(r); else launch(); }, () => { pending--; if (!done) launch(); });
+      const known = st && st.ok && st.ms < 2500;
+      timer = setTimeout(launch, known ? Math.max(700, Math.min(1600, st.ms * 1.6)) : 650);
+    };
+    launch();
+    if (settings.ownerKey && settings.ownerKey !== settings.ytKey) {
+      keyTimer = setTimeout(() => { if (done) return; pending++; searchViaKey(q, settings.ownerKey).then(r => { pending--; if (!done && r.length) win(r); else if (!done) launch(); }, () => { pending--; if (!done) launch(); }); }, 3000);
+    }
+  });
+}
+
+// Short on purpose: the app shows it with a "Try Again!" button and a "Fix issue" link to Settings → YouTube matching
+const YT_UNREACHABLE = 'Couldn\'t reach YouTube search right now.';
 const qCache = new Map();
 // preferFree: try free servers before spending API-key quota (used by the Search page while typing)
 async function rawSearch(q, { preferFree = false, prefer = null } = {}) {
@@ -1205,14 +1874,16 @@ async function rawSearch(q, { preferFree = false, prefer = null } = {}) {
     if (settings.customInstance) { const b = settings.customInstance.replace(/\/$/, ''); addServer('inv', b); order.push(b); }
     if (prefer) order.push(prefer);
     for (const b of rankServers()) if (!order.includes(b)) order.push(b);
-    for (const base of order.slice(0, 7)) {
+    if (!prefer) { try { return await raceSearch(q, order.slice(0, 12)); } catch { } }
+    else for (const base of order.slice(0, 7)) {
       if (tried.has(base)) continue; tried.add(base);
       try { const r = await hit(base, q); if (r.length) return r; } catch { }
     }
+    if (prefer) { try { return await proxySearch(q); } catch { } }
     // Free servers all failed: fall back to your key if we skipped it, then the app's backup key
     if (settings.ytKey && preferFree) { try { return await searchViaKey(q); } catch { } }
     if (settings.ownerKey && settings.ownerKey !== settings.ytKey) { try { return await searchViaKey(q, settings.ownerKey); } catch (e) { console.warn('backup key search failed', e); } }
-    throw new Error('Couldn\'t reach YouTube search right now — try again in a moment, or add a free YouTube API key in Settings → YouTube matching.');
+    throw new Error(YT_UNREACHABLE);
   })();
   qCache.set(key, p);
   p.catch(() => qCache.delete(key));
@@ -1220,6 +1891,18 @@ async function rawSearch(q, { preferFree = false, prefer = null } = {}) {
   return p;
 }
 
+// Previews, snippets and teasers (often uploaded before a release, or as Shorts) aren't the full song
+const PREVIEW = /(\b(preview|snippet|teaser|trailer|sneak ?peek|shorts|30 ?sec(ond)?s?|coming soon|unreleased|leak(ed)?)\b|#shorts?\b)/;
+function isPreview(r, t) {
+  const raw = String(r.title || '').toLowerCase(), song = String(t?.title || '').toLowerCase();
+  if (PREVIEW.test(raw) && !PREVIEW.test(song)) return true;
+  const full = t?.durationMs ? t.durationMs / 1000 : 0;
+  if (r.seconds) {
+    if (full > 90 && r.seconds < full * 0.72) return true; // much shorter than the real song
+    if (!full && r.seconds < 70) return true;               // a minute or less: almost always a preview/short
+  }
+  return false;
+}
 // Score a result for "video" (official music video) or "audio" (Topic channel / official audio)
 function score(r, t, mode) {
   const title = norm(r.title), author = String(r.author || '').toLowerCase();
@@ -1247,49 +1930,181 @@ function score(r, t, mode) {
     if (diff < 5) s += 3; else if (diff > 90 && mode === 'audio') s -= 3;
   }
   if (r.seconds > 1200) s -= 5;
+  if (isPreview(r, t)) s -= 14; // never pick a preview when the full song is there
   if (r.views > 1e6) s += 1;
   return s;
 }
-function pick(list, t, mode, notId) {
+// Loose fallback (the older scoring): used only when no result passes the strict rules below
+function pickLoose(list, t, mode, notId) {
   const b = list.filter(r => r.id !== notId).map(r => [score(r, t, mode), r]).sort((a, b) => b[0] - a[0])[0];
   return b && b[0] >= 8 ? b[1] : null;
+}
+
+// ---------- Strict matching ----------
+// 1. The artist's own upload first: their channel, their "Artist - Topic" profile, or their VEVO.
+// 2. Otherwise the most-played upload whose title is exactly this song (by this artist).
+// 3. Audio: if no audio upload matches, the music video is used for audio too.
+const MATCH_V = 2; // bump when these rules change, so older matches get quietly re-checked
+const FILLER = new Set(['official', 'video', 'music', 'audio', 'lyric', 'lyrics', 'visualizer', 'visualiser', 'hd', 'hq', '4k', 'mv', 'm', 'v', 'explicit', 'clean', 'topic', 'vevo', 'and', 'x', 'vs', 'ft', 'feat', 'featuring', 'with', 'prod', 'by', 'the', 'new', 'song', 'full', 'track', 'single', 'remastered', 'remaster', 'premiere', 'color', 'coded', 'eng', 'sub', 'subs', 'lyricvideo', 'officialvideo']);
+const NOISE_BR = /[\(\[\{【][^\)\]\}】]*[\)\]\}】]/g;
+const BAD_VARIANT = /\b(cover|karaoke|instrumental|reaction|react|8d|slowed|sped ?up|nightcore|reverb|remix|live|acoustic|extended|1 ?hour|loop|piano version|tutorial|lesson|fan ?made|mashup|dance practice|choreography|bass boosted|a ?cappella|acapella|unplugged|demo|rehearsal)\b/;
+const songCore = t => norm(String(t.title || '').replace(/\s*[\(\[](feat|ft|with)[^\)\]]*[\)\]]/i, '').replace(/\s+(feat|ft)\.?\s.*$/i, ''));
+const artistNames = t => [...new Set([mainArtist(t.artist), ...(t.artists || [])].map(norm).filter(Boolean))];
+const tokens = s => s.split(' ').filter(Boolean);
+const squash = s => s.replace(/ /g, '');
+const isTopic = r => /\s-\stopic$/i.test(String(r.author || ''));
+// The channel name, minus the bits that aren't the artist ("- Topic", "VEVO", "Official", "Music"…)
+const channelCore = r => norm(String(r.author || '').replace(/\s*-\s*topic$/i, '').replace(/vevo$/i, '').replace(/\b(official|music|tv|channel|records?|hq)\b/gi, ''));
+// From the artist's own channel / Topic profile / VEVO?
+function fromArtist(r, t) {
+  const c = squash(channelCore(r)); if (!c) return false;
+  return artistNames(t).some(a => { const s = squash(a); return s && (c === s || (s.length >= 4 && (c === s + 'official' || c === 'the' + s || c === s + 'music'))); });
+}
+// The result's title is this song and nothing else (once artist names, "Official Video" etc. are set aside)
+// Plain words, for comparing titles (keeps everything norm() would strip, like "(Live)" or "- Remix")
+const plain = x => String(x ?? '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/&/g, ' and ').replace(/['’‘`´]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+// Set aside brackets/segments that only say "Official Video", "feat. X", "Remastered 2011"…;
+// anything else, like "(Taylor's Version)" or "(Sped Up)", stays part of the title
+function cleanTitle(title, noise) {
+  let raw = String(title || '').replace(NOISE_BR, m => {
+    const inner = plain(m);
+    return !inner || /^(feat|ft|featuring|with|prod|from)\b/.test(inner) || tokens(inner).every(noise) ? ' ' : ' ' + m.slice(1, -1) + ' ';
+  });
+  raw = raw.replace(/[|｜].*$/, ' ').split(/\s[-–—]\s/).map(seg => seg.replace(/\s+(feat|ft|featuring)\.?\s.*$/i, ' ')).filter(seg => !tokens(plain(seg)).every(noise) || !plain(seg)).join(' ');
+  return tokens(plain(raw));
+}
+const fillerOnly = w => FILLER.has(w) || /^\d{4}$/.test(w);
+// The result's title is this song and nothing else (apart from artist names, "Official Video" etc.)
+function titleMatches(r, t) {
+  const song = cleanTitle(t.title, w => fillerOnly(w) && !['the', 'and', 'x', 'new', 'song', 'music', 'track', 'with', 'by', 'full', 'original'].includes(w));
+  if (!song.length) return false; // (titles in other scripts: the looser matching handles those)
+  const skip = new Set([...artistNames(t).flatMap(w => tokens(plain(w))), ...tokens(plain(channelCore(r))), ...tokens(plain(r.author))]);
+  const noise = w => fillerOnly(w) || skip.has(w);
+  const res = cleanTitle(r.title, noise);
+  for (let k = 0; k + song.length <= res.length; k++) {
+    if (song.every((w, n) => res[k + n] === w)) return [...res.slice(0, k), ...res.slice(k + song.length)].every(noise);
+  }
+  return false;
+}
+// Says it's another version (remix, live, cover, sped up…) when the song itself isn't
+function otherVersion(r, t) {
+  const raw = String(r.title || '').toLowerCase(), song = String(t.title || '').toLowerCase();
+  const m = raw.match(BAD_VARIANT);
+  return !!m && !song.includes(m[1].split(' ')[0]);
+}
+// How well an upload suits the mode: audio wants the Topic track / official audio, video wants the music video
+function kindOf(r, mode) {
+  const raw = String(r.title || '').toLowerCase(), topic = isTopic(r);
+  const mv = /official (music )?video|music video|\bm\/?v\b|official visual|official film/.test(raw);
+  const aud = /official audio|\baudio\b/.test(raw);
+  const lyr = /lyric|visuali[sz]er/.test(raw);
+  if (mode === 'audio') return topic ? 4 : aud ? 3 : lyr ? 2 : mv ? 0 : 1;
+  return topic ? -1 : mv ? 4 : (aud || lyr) ? 0 : 2;
+}
+function lengthOK(r, t, mode) {
+  const full = t.durationMs ? t.durationMs / 1000 : 0;
+  if (!full || !r.seconds) return true;
+  if (mode === 'audio') return Math.abs(r.seconds - full) <= Math.max(20, full * 0.12);
+  return r.seconds >= full * 0.8 && r.seconds <= full + 300; // music videos often run longer (intros, skits)
+}
+function strictPick(list, t, mode, notId) {
+  const ok = list.filter(r => r.id && r.id !== notId && r.seconds <= 1200 && !isPreview(r, t) && !otherVersion(r, t) && titleMatches(r, t) && lengthOK(r, t, mode));
+  const byViews = (a, b) => (b.views || 0) - (a.views || 0);
+  // 1. the artist's own upload
+  const own = ok.filter(r => fromArtist(r, t) && kindOf(r, mode) >= 2);
+  if (own.length) { const best = Math.max(...own.map(r => kindOf(r, mode))); return own.filter(r => kindOf(r, mode) === best).sort(byViews)[0]; }
+  // 2. the most-played upload that's clearly this song by this artist
+  const names = artistNames(t);
+  const byArtist = r => { const hay = ' ' + norm(r.title) + ' ' + norm(r.author) + ' '; return names.some(a => hay.includes(' ' + a + ' ') || squash(hay).includes(squash(a))); };
+  const rest = ok.filter(r => byArtist(r) && kindOf(r, mode) >= (mode === 'audio' ? 3 : 4));
+  return rest.sort(byViews)[0] || null;
 }
 
 const inflight = new Map();
 const hot = new Map(); // matches already looked up this session (skips the database round-trip)
 function forget(id) { id ? hot.delete(id) : hot.clear(); }
-function findForTrack(t, { force = false, prefer = null } = {}) {
+function findForTrack(t, { force = false, prefer = null, need = null } = {}) {
   if (!t) return Promise.reject(new Error('No song'));
   if (!force && hot.has(t.id)) return Promise.resolve(hot.get(t.id));
   if (!force && inflight.has(t.id)) return inflight.get(t.id);
   const p = (async () => {
     if (!force) {
       const c = await db.get('ytcache', t.id);
-      if (c && (c.video || c.audio)) { hot.set(t.id, c); if (hot.size > 2000) hot.delete(hot.keys().next().value); return c; }
+      // a match saved earlier that turns out to be a preview gets looked up again (your own links are kept)
+      const stalePreview = c && !c.manual && !c.fromSearch && [c.videoTitle, c.audioTitle].some(x => x && isPreview({ title: x }, t));
+      if (c && (c.video || c.audio) && !stalePreview) {
+        hot.set(t.id, c); if (hot.size > 2000) hot.delete(hot.keys().next().value);
+        if (!c.manual && !c.fromSearch && c.mv !== MATCH_V) recheckLater(t);
+        return c;
+      }
     }
     const base = `${mainArtist(t.artist)} ${t.title.replace(/\s*[\(\[](feat|ft|with)[^\)\]]*[\)\]]/i, '')}`;
-    const out = { video: null, audio: null, videoTitle: '', audioTitle: '', checkedAt: Date.now() };
+    const out = { video: null, audio: null, videoTitle: '', audioTitle: '', checkedAt: Date.now(), mv: MATCH_V };
     let list = await rawSearch(base, { prefer });
-    let v = pick(list, t, 'video'), a = pick(list, t, 'audio', v?.id);
+    let v = strictPick(list, t, 'video'), a = strictPick(list, t, 'audio', v?.id);
+    const save = async () => {
+      // nothing passed the strict rules: fall back to the looser scoring (video), and for audio use the music video
+      let vv = v || pickLoose(list, t, 'video', a?.id), aa = a, fromVideo = false;
+      if (!aa && vv) { aa = vv; fromVideo = true; }
+      if (!aa) aa = pickLoose(list, t, 'audio', vv?.id);
+      Object.assign(out, { video: null, audio: null, videoTitle: '', audioTitle: '', guess: undefined, audioFromVideo: undefined, strict: !!(v || a) || undefined });
+      if (vv) { out.video = vv.id; out.videoTitle = vv.title; if (vv.views) out.videoViews = vv.views; }
+      if (aa) { out.audio = aa.id; out.audioTitle = aa.title; if (aa.views) out.audioViews = aa.views; if (fromVideo) out.audioFromVideo = true; }
+      // last resort, only if the title still matches (songs in other scripts can't be checked this way)
+      const sp = plain(songCore(t)), named = r => !sp || (' ' + plain(r.title) + ' ').includes(' ' + sp + ' ');
+      const guess = !out.video && !out.audio && (list.find(r => named(r) && !isPreview(r, t) && !otherVersion(r, t)) || list.find(r => named(r) && !isPreview(r, t)) || (!sp ? list[0] : null));
+      if (guess) { out.audio = guess.id; out.audioTitle = guess.title; out.guess = true; if (guess.views) out.audioViews = guess.views; }
+      for (const k of Object.keys(out)) if (out[k] === undefined) delete out[k];
+      await db.put('ytcache', { ...out }, t.id);
+      notePop(t.id, out);
+      if (out.video || out.audio) hot.set(t.id, { ...out });
+      return { ...out };
+    };
     // Only spend a second search on whatever is still missing
     if (!a || !v) {
-      try {
-        const more = await rawSearch(`${base} ${!a ? 'official audio' : 'official music video'}`, { prefer });
+      const second = rawSearch(`${base} ${!a ? 'official audio' : 'official music video'}`, { prefer }).then(more => {
         const seen = new Set(list.map(r => r.id));
         list = [...list, ...more.filter(r => !seen.has(r.id))];
-        v = v || pick(list, t, 'video', a?.id); a = a || pick(list, t, 'audio', v?.id);
-      } catch { }
+        v = v || strictPick(list, t, 'video', a?.id); a = a || strictPick(list, t, 'audio', v?.id);
+      }).catch(() => { });
+      // The version you're about to play is already known: start it now, finish the other quietly
+      // (audio can start on the music video straight away: it's the fallback anyway)
+      if (need && (need === 'video' ? v : (a || v))) { const first = await save(); second.then(save).catch(() => { }); return first; }
+      await Promise.race([second, sleep(need ? 2500 : 60000)]);
     }
-    if (v) { out.video = v.id; out.videoTitle = v.title; }
-    if (a) { out.audio = a.id; out.audioTitle = a.title; }
-    if (!out.video && !out.audio && list[0]) { out.audio = list[0].id; out.audioTitle = list[0].title; out.guess = true; }
-    await db.put('ytcache', out, t.id);
-    if (out.video || out.audio) hot.set(t.id, out);
-    return out;
+    return save();
   })();
   inflight.set(t.id, p);
-  p.finally(() => inflight.delete(t.id));
+  p.finally(() => inflight.delete(t.id)).catch(() => { }); // (the caller handles the error; this copy mustn't show up as unhandled)
   return p;
+}
+
+// Matches made by older rules are re-checked quietly in the background, one at a time and gently paced,
+// only for songs you actually play or that come up next — the song keeps playing with its current match
+// meanwhile, and the better match is used from the next time it plays.
+const recheckQ = new Map();
+let recheckOn = false, recheckBudget = 150;
+function recheckLater(t) {
+  if (recheckBudget <= 0 || recheckQ.size >= Math.min(40, recheckBudget) || recheckQ.has(t.id) || inflight.has(t.id)) return; // (a short list: the songs you're actually playing)
+  recheckQ.set(t.id, t);
+  if (!recheckOn) runRecheck();
+}
+async function runRecheck() {
+  recheckOn = true;
+  try {
+    while (recheckQ.size && recheckBudget > 0) {
+      await sleep(document.hidden ? 6000 : 2500);
+      if (!navigator.onLine) continue;
+      const [id, t] = recheckQ.entries().next().value; recheckQ.delete(id);
+      const c = await db.get('ytcache', id);
+      if (!c || c.manual || c.fromSearch || c.mv === MATCH_V) continue;
+      recheckBudget--;
+      try {
+        const n = await findForTrack(t, { force: true });
+        if (!n.video && !n.audio) await db.put('ytcache', { ...c, mv: MATCH_V }, id); // nothing better found: keep the old match
+      } catch { await db.put('ytcache', { ...c, mv: MATCH_V }, id).catch(() => { }); }
+    }
+  } finally { recheckOn = false; }
 }
 
 // Match many songs quickly: a few parallel workers, each pinned to a different server.
@@ -1410,7 +2225,82 @@ async function publicPlaylist(listId) {
   throw new Error('Couldn\'t read that playlist. Make sure it\'s public or unlisted, or sign in with YouTube to import your private playlists.');
 }
 
-return { setYTSettings, startInstances, rawSearch, forget, findForTrack, matchMany, setManual, thumb, parseYouTubeId, videoToSong, youtubePlaylistLinks, parsePlaylistId, publicPlaylist };
+// ---------- Popularity (views & likes of each song's music video) ----------
+// Views come free with every search. Likes (and fresher views) are looked up in the background, only
+// for songs in a list sorted by "Most popular", a few at a time: 50 per request with a YouTube key,
+// otherwise one by one from free services, gently paced. Everything is saved with the song's match.
+const pop = new Map();   // track id -> score (missing = not known yet)
+let popReady = null;
+const popularity = id => pop.has(id) ? pop.get(id) : -1;
+const scoreOf = c => {
+  const st = c?.stats, views = st?.v ?? (c?.video ? c.videoViews : null) ?? c?.audioViews ?? null;
+  if (views == null) return null;
+  return views + (st?.l || 0) * 20; // a like says more than a view
+};
+const popMeta = new Map(); // track id -> [video id, when its numbers were fetched]
+function notePop(id, c) { const sc = scoreOf(c); if (sc != null) pop.set(id, sc); const vid = c?.video || c?.audio; if (vid) popMeta.set(id, [vid, c.stats?.at || 0]); }
+function loadPopularity() {
+  return popReady || (popReady = (async () => {
+    try { const [ks, vs] = await Promise.all([db.keys('ytcache'), db.all('ytcache')]); ks.forEach((k, i) => notePop(k, vs[i])); } catch { }
+  })());
+}
+const statsWanted = new Map(); // track id -> video id, waiting to be looked up
+const statsTried = new Set();
+let statsRunning = false, statsBudget = 400, statsFails = 0; // per visit, for the keyless route
+const STATS_AGE = 30 * 864e5;
+// Ask for views & likes of these songs (only ones with a match and no recent numbers)
+async function wantStats(trackIds, onUpdate) {
+  await loadPopularity();
+  for (const id of trackIds) {
+    if (statsTried.has(id) || statsWanted.has(id)) continue;
+    const m = popMeta.get(id);
+    if (!m || Date.now() - m[1] < STATS_AGE) continue;
+    statsWanted.set(id, m[0]);
+  }
+  if (!statsRunning && statsWanted.size) runStats(onUpdate);
+}
+async function runStats(onUpdate) {
+  statsRunning = true;
+  const key = settings.ytKey || settings.ownerKey;
+  let changed = 0;
+  const save = async (id, v, l) => {
+    const c = await db.get('ytcache', id); if (!c) return;
+    c.stats = { v: +v || 0, l: +l || 0, at: Date.now() };
+    await db.put('ytcache', c, id); notePop(id, c);
+    if (++changed % 15 === 0) onUpdate?.();
+  };
+  try {
+    while (statsWanted.size) {
+      const batch = [...statsWanted].slice(0, key ? 50 : 1);
+      batch.forEach(([id]) => { statsWanted.delete(id); statsTried.add(id); });
+      if (key) {
+        try {
+          const d = await fetchJSON(`https://www.googleapis.com/youtube/v3/videos?part=statistics&id=${batch.map(b => b[1]).join(',')}&key=${encodeURIComponent(key)}`, 8000);
+          const by = new Map((d.items || []).map(i => [i.id, i.statistics]));
+          for (const [id, vid] of batch) { const st = by.get(vid); if (st) await save(id, st.viewCount, st.likeCount); }
+          continue;
+        } catch { } // key out of quota / blocked: fall through to the free route for this batch
+      }
+      for (const [id, vid] of batch) {
+        if (statsBudget-- <= 0) { statsWanted.clear(); break; }
+        const st = await freeStats(vid);
+        if (st) { statsFails = 0; await save(id, st.v, st.l); }
+        else if (++statsFails >= 5) { statsWanted.clear(); statsBudget = 0; break; } // the free services are down: try again next visit
+        await sleep(document.hidden ? 1500 : 350); // gentle on the free services, and quieter in the background
+      }
+    }
+  } finally { statsRunning = false; if (changed % 15) onUpdate?.(); }
+}
+// Keyless: Return YouTube Dislike's public API (views + likes), then an Invidious server
+async function freeStats(vid) {
+  try { const d = await fetchJSON(`https://returnyoutubedislikeapi.com/votes?videoId=${encodeURIComponent(vid)}`, 5000); if (d && d.viewCount != null) return { v: d.viewCount, l: d.likes }; } catch { }
+  for (const base of rankServers().filter(b => pool.get(b).kind === 'inv').slice(0, 2)) {
+    try { const d = await fetchJSON(`${base}/api/v1/videos/${encodeURIComponent(vid)}?fields=viewCount,likeCount`, 5000); if (d && d.viewCount != null) { record(base, true, 800); return { v: d.viewCount, l: d.likeCount }; } } catch (e) { record(base, false, 0, e.rate); }
+  }
+  return null;
+}
+
+return { setYTSettings, startInstances, proxySearch, YT_UNREACHABLE, rawSearch, isPreview, MATCH_V, fromArtist, titleMatches, forget, findForTrack, matchMany, setManual, thumb, parseYouTubeId, videoToSong, youtubePlaylistLinks, parsePlaylistId, publicPlaylist, popularity, loadPopularity, wantStats };
 })();
 // ---------- ytaccount.js ----------
 const __m_ytaccount = (() => {
@@ -1476,7 +2366,7 @@ async function signIn({ prompt = '' } = {}) {
 }
 async function signOut() {
   try { if (token && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(token.access, () => { }); } catch { }
-  token = null; await kv.del('ytToken'); emit('yt-account');
+  token = null; await kv.del('ytToken', { everywhere: true }); emit('yt-account');
 }
 
 class QuotaError extends Error { constructor() { super('YouTube\'s daily limit for this app has been reached. Your upload is saved — tap "Resume" tomorrow (limits reset at midnight Pacific time), or add your own Google key in Settings for your own limit.'); this.quota = true; } }
@@ -1650,7 +2540,7 @@ async function token() {
 }
 
 const isConnected = async () => !!(await kv.get('spotifyToken'));
-const disconnect = () => kv.del('spotifyToken');
+const disconnect = () => kv.del('spotifyToken', { everywhere: true });
 
 async function api(url) {
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -1998,12 +2888,15 @@ const { db, kv } = __m_db;
 const { lib } = __m_store;
 const store = __m_store;
 const yt = __m_youtube;
-const { emit, toast, debounce } = __m_util;
+const { emit, toast, debounce, genreOf } = __m_util;
+const { logoSrc } = __m_ui;
 
+const NO_MATCH = 'No YouTube match for this song.';
 const P = {
   queue: [],          // [{id, user}]
+  origin: '',         // where the queue came from: 'mix' (BAZINGA! button) or '' (a list played as-is)
   cursor: -1,
-  mode: 'audio',      // 'video' | 'audio'
+  mode: 'video',      // 'video' | 'audio' — music video is the default
   preferOffline: true,
   shuffle: false,
   repeat: 'off',      // off | all | one
@@ -2016,22 +2909,36 @@ const P = {
   error: ''
 };
 
-const audio = new Audio();
-audio.preload = 'auto';
+// Two audio elements: the one playing, and the next offline song already loaded behind it (no gap between songs)
+let audio = new Audio(), audioNext = new Audio();
+audio.preload = audioNext.preload = 'auto';
+let preLocal = null;       // { tid, url } — the next offline song, loaded and waiting in audioNext
+let ytPre = null, preYT = null; // computers: a second, hidden YouTube player that buffers the next song ({ tid, vid, mode })
 let ytPlayer = null, ytReady = null, tick = null, objUrl = null, loadToken = 0;
 let wantPlay = false;      // the listener wants music playing (used to undo pauses the phone does on its own)
 let resumeAt = 0, resumeFor = null; // where to pick up the restored song after a refresh
 let duckLevel = 1;         // temporary volume dip while the voice assistant talks (never saved)
 let endHook = null;        // app.js: what to play when the queue runs out
+let pausedDuring = -1;     // the listener paused while this load was still starting
+let startedFor = -1;       // the load whose song has really started playing at least once
+let ytPausedAt = 0;        // when YouTube last reported a pause while the app was on screen
+let verify = null;         // checks that an instant "play" really started
+// Read-only: does the listener want music playing right now? (drives instant Play/Pause feedback)
+Object.defineProperty(P, 'want', { get: () => wantPlay, enumerable: false });
+// What every Play/Pause button should show: flips the moment you tap, no waiting for YouTube
+const isOn = () => P.playing || (wantPlay && P.loading);
 
 const changed = () => {
   emit('player', P);
   if ('mediaSession' in navigator) try { navigator.mediaSession.playbackState = current() ? (P.playing || (wantPlay && P.loading) ? 'playing' : 'paused') : 'none'; } catch { }
 };
-const persist = debounce(() => kv.set('player', {
-  queue: P.queue, cursor: P.cursor, mode: P.mode, shuffle: P.shuffle, repeat: P.repeat, volume: P.volume, preferOffline: P.preferOffline,
-  time: Math.floor(P.time || 0)
-}), 500);
+// P.at = when this device last did anything with the player (used to decide which device "wins" on sync)
+// wasOn = music was playing when the app was last seen (so it can carry on when you come back)
+const saveNow = () => { P.at = Date.now(); return kv.set('player', {
+  queue: P.queue, cursor: P.cursor, origin: P.origin, mode: P.mode, shuffle: P.shuffle, repeat: P.repeat, volume: P.volume, preferOffline: P.preferOffline,
+  time: Math.floor(P.time || 0), at: P.at, wasOn: !!(wantPlay && current())
+}); };
+const persist = debounce(saveNow, 500);
 const setEndHook = fn => { endHook = fn; };
 const outVol = () => Math.max(0, Math.min(1, P.volume * duckLevel));
 
@@ -2041,9 +2948,40 @@ function audioMode(type = 'playback') { try { if (navigator.audioSession && navi
 
 const current = () => (P.cursor >= 0 && P.queue[P.cursor]) ? lib.tracks.get(P.queue[P.cursor].id) : null;
 
+// ---------- Continue on another device ----------
+// What's playing here, for device sync (song, spot in the song, queue, video/audio, shuffle).
+function syncState() {
+  const q = P.queue.slice(Math.max(0, P.cursor - 50), P.cursor + 250), off = Math.max(0, P.cursor - 50);
+  const extra = []; // songs that aren't in the library (a BAZINGA! mix, search results) travel with the queue
+  for (const it of q) { const t = lib.tracks.get(it.id); if (t?.transient) { const x = { ...t }; delete x.transient; extra.push(x); } }
+  return { queue: q, cursor: P.cursor - off, time: Math.floor(P.time || 0), mode: P.mode, shuffle: P.shuffle, origin: P.origin, at: P.at || 0, tracks: extra };
+}
+const lastActive = () => P.at || 0;
+// Take over another device's spot (only when nothing is playing here). Press play to continue.
+function adopt(s) {
+  if (!s || isOn()) return false;
+  for (const t of s.tracks || []) if (!lib.tracks.has(t.id)) store.remember(t);
+  const queue = (s.queue || []).filter(q => lib.tracks.has(q.id));
+  if (!queue.length) return false;
+  const curId = s.queue[s.cursor]?.id, cursor = Math.max(0, queue.findIndex(q => q.id === curId));
+  loadToken++; audio.pause(); try { ytPlayer?.pauseVideo?.(); } catch { }
+  wantPlay = false;
+  Object.assign(P, { queue, cursor, mode: s.mode || P.mode, shuffle: !!s.shuffle, origin: s.origin || '', playing: false, loading: false, source: null, ytId: null, error: '', time: s.time || 0 });
+  const t = current(); P.duration = (t?.durationMs || 0) / 1000;
+  resumeAt = s.time || 0; resumeFor = t?.id || null;
+  P.at = s.at || Date.now();
+  kv.set('player', { queue: P.queue, cursor: P.cursor, origin: P.origin, mode: P.mode, shuffle: P.shuffle, repeat: P.repeat, volume: P.volume, preferOffline: P.preferOffline, time: Math.floor(P.time), at: P.at });
+  if (t) setMediaSession(t);
+  changed(); emit('time', P);
+  return true;
+}
 async function restore() {
   const s = await kv.get('player');
-  if (s) { Object.assign(P, s, { playing: false }); resumeAt = +s.time || 0; P.time = resumeAt; }
+  if (s) { Object.assign(P, s, { playing: false }); delete P.wasOn; resumeAt = +s.time || 0; P.time = resumeAt; }
+  // The app was closed (or the phone cleared it) while music played less than 30 min ago: carry on
+  resumeOnLaunch = !!(s?.wasOn && Date.now() - (s.at || 0) < 30 * 60e3);
+  // v1.6: music video is the default for everyone (once); switching to Audio afterwards is remembered
+  if (!(await kv.get('videoDefault'))) { P.mode = 'video'; await kv.set('videoDefault', 1); persist(); }
   P.queue = P.queue.filter(q => lib.tracks.has(q.id));
   if (P.cursor >= P.queue.length) P.cursor = P.queue.length - 1;
   const t = current();
@@ -2053,6 +2991,8 @@ async function restore() {
   audio.volume = P.volume;
   setupMediaSession();
   changed();
+  // Look up the restored song (and the next ones) in the background, so "Resume" starts instantly
+  if (t) setTimeout(() => { prefetch(t.id); prefetchNext(loadToken); }, 1200);
 }
 
 // ---------- YouTube IFrame player ----------
@@ -2060,29 +3000,13 @@ function loadYT() {
   if (ytReady) return ytReady;
   ytReady = new Promise((resolve, reject) => {
     window.onYouTubeIframeAPIReady = () => {
-      ytPlayer = new YT.Player('yt-player', {
-        width: '100%', height: '100%',
-        // cc_load_policy 0 + unloading the captions module = no subtitles by default
-        playerVars: { playsinline: 1, rel: 0, modestbranding: 1, cc_load_policy: 0, iv_load_policy: 3, ...(location.protocol.startsWith('http') ? { origin: location.origin } : {}) },
-        events: {
-          onReady: () => { ytPlayer.setVolume(outVol() * 100); resolve(ytPlayer); },
-          onStateChange: e => {
-            if (P.source !== 'yt') return;
-            if (e.data === YT.PlayerState.PLAYING) { P.playing = true; P.loading = false; P.needsTap = false; wantPlay = true; resumeTries = 0; noCaptions(); changed(); }
-            else if (e.data === YT.PlayerState.PAUSED) {
-              if (isRerouting()) return;
-              // Phones pause YouTube when you leave the browser or lock the screen. If you didn't
-              // ask for that, start it again straight away.
-              if (wantPlay && document.hidden && Date.now() - hiddenAt < 4000 && resumeTries < 6) { resumeTries++; setTimeout(() => { if (wantPlay) ytPlayer.playVideo(); }, 200 * resumeTries); return; }
-              P.playing = false; if (!document.hidden) wantPlay = false; changed();
-            }
-            else if (e.data === YT.PlayerState.ENDED) ended();
-            else if (e.data === YT.PlayerState.BUFFERING) { P.loading = true; changed(); }
-            else if (e.data === YT.PlayerState.CUED && wantPlay) ytPlayer.playVideo();
-          },
-          onError: e => ytError(e.data)
-        }
-      });
+      ytPlayer = makeYT('yt-player', () => { ytPlayer.setVolume(outVol() * 100); markActiveYT(); resolve(ytPlayer); });
+      // Computers: a second player waits behind the first and buffers the next song while this one plays
+      if (dualYT()) {
+        const slot = document.createElement('div'); slot.id = 'yt-player-b';
+        document.getElementById('yt-player')?.parentElement?.appendChild(slot);
+        ytPre = makeYT('yt-player-b', pl => { try { pl.mute(); } catch { } markActiveYT(); });
+      }
     };
     const s = document.createElement('script');
     s.src = 'https://www.youtube.com/iframe_api';
@@ -2091,21 +3015,180 @@ function loadYT() {
   });
   return ytReady;
 }
+// Both YouTube players are built the same way; only the one that's playing (ytPlayer) drives the app
+function makeYT(elId, onReady) {
+  const pl = new YT.Player(elId, {
+        width: '100%', height: '100%',
+        // cc_load_policy 0 + unloading the captions module = no subtitles by default
+        playerVars: { playsinline: 1, rel: 0, modestbranding: 1, cc_load_policy: 0, iv_load_policy: 3, ...(location.protocol.startsWith('http') ? { origin: location.origin } : {}) },
+        events: {
+          onReady: () => onReady(pl),
+          onStateChange: e => {
+            if (pl !== ytPlayer) { preState(pl, e.data); return; }
+            if (P.source !== 'yt') return;
+            // You paused while the song was still starting: hold it paused when it gets going — once.
+            // (A Play pressed on the YouTube video itself after that is yours, and is respected.)
+            if (e.data === YT.PlayerState.PLAYING && !wantPlay && pausedDuring === loadToken) { pausedDuring = -1; startedFor = loadToken; try { ytPlayer.pauseVideo(); } catch { } P.loading = false; changed(); return; }
+            if (e.data === YT.PlayerState.PLAYING) { startedFor = loadToken; pausedDuring = -1; clearTimeout(verify); quietStart = false; P.playing = true; P.loading = false; P.needsTap = false; wantPlay = true; resumeTries = 0; noCaptions(); if (!tick) startTick(); changed(); }
+            else if (e.data === YT.PlayerState.PAUSED) {
+              if (isRerouting()) return;
+              // Phones pause YouTube when you leave the browser or lock the screen. If you didn't
+              // ask for that, start it again straight away.
+              // (Only right after leaving / a new song starting — a pause you make later from the lock screen is respected.)
+              if (wantPlay && document.hidden && (Date.now() - hiddenAt < 8000 || Date.now() - startedAt < 8000) && resumeTries < 10) { resumeTries++; setTimeout(() => { try { if (wantPlay) ytPlayer.playVideo(); } catch { } }, Math.min(150 * resumeTries, 1500)); settleHidden(); return; }
+              P.playing = false; P.loading = false;
+              if (!document.hidden) {
+                ytPausedAt = Date.now();
+                if (!leavingNow()) wantPlay = false;
+                // (a tap on the YouTube video can look like "leaving the app" for a moment: if the app is
+                // still on screen a moment later, it was your own pause on the video — keep it paused)
+                else { const tok = loadToken; setTimeout(() => { let st = -9; try { st = ytPlayer.getPlayerState(); } catch { } if (tok === loadToken && !document.hidden && P.source === 'yt' && st === 2 && !P.playing) { wantPlay = false; changed(); } }, 1000); }
+              }
+              changed();
+            }
+            else if (e.data === YT.PlayerState.ENDED) ended();
+            else if (e.data === YT.PlayerState.BUFFERING) { if (!P.loading) { P.loading = true; changed(); } }
+            else if (e.data === YT.PlayerState.CUED && wantPlay) ytPlayer.playVideo();
+          },
+          onError: e => { if (pl === ytPlayer) ytError(e.data); else preYT = null; }
+        }
+      });
+  return pl;
+}
+// ---------- Next song, already loading ----------
+// Computers (not phones/tablets, which only let the player that was tapped make sound) keep a second
+// YouTube player that loads the next song muted in the last 30 s of this one, then swap to it instantly.
+const dualYT = () => {
+  try { return !/iphone|ipad|ipod|android/i.test(navigator.userAgent) && !(navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) && matchMedia('(hover: hover) and (pointer: fine)').matches; } catch { return false; }
+};
+function markActiveYT() {
+  try { ytPlayer?.getIframe?.()?.classList.remove('yt-idle'); ytPre?.getIframe?.()?.classList.add('yt-idle'); } catch { }
+}
+// The waiting player: once the next song starts buffering, hold it paused at the start
+function preState(pl, st) {
+  if (pl !== ytPre || !preYT) return;
+  if (st === 1) { try { pl.pauseVideo(); pl.seekTo(0, true); } catch { } preYT.ready = true; }
+}
+function nextIndex() {
+  if (P.repeat === 'one' || stopAfterSong) return -1;
+  if (P.cursor < P.queue.length - 1) return P.cursor + 1;
+  return P.repeat === 'all' && P.queue.length > 1 ? 0 : -1;
+}
+let preBusy = false;
+async function preloadNext() {
+  if (preBusy) return;
+  const i = nextIndex(); if (i < 0) return;
+  const t = lib.tracks.get(P.queue[i]?.id); if (!t) return;
+  preBusy = true;
+  try {
+    // An offline song: read the file and have it ready to play
+    if (t.localFileId && (P.preferOffline || !navigator.onLine)) {
+      if (preLocal?.tid === t.id) return;
+      const f = await db.get('files', t.localFileId);
+      if (!f?.blob) return;
+      if (preLocal?.url) URL.revokeObjectURL(preLocal.url);
+      const url = URL.createObjectURL(f.blob);
+      preLocal = { tid: t.id, url };
+      audioNext.src = url; audioNext.volume = outVol(); applySink(audioNext);
+      try { audioNext.load(); } catch { }
+      return;
+    }
+    if (!navigator.onLine || !ytPre?.loadVideoById || preYT?.tid === t.id) return;
+    const c = await yt.findForTrack(t, { need: P.mode });
+    const vid = c[P.mode] || c[P.mode === 'video' ? 'audio' : 'video'];
+    if (!vid || !ytPre?.loadVideoById || (preYT?.tid === t.id && preYT.vid === vid)) return;
+    preYT = { tid: t.id, vid, mode: P.mode, ready: false };
+    try { ytPre.mute(); ytPre.loadVideoById(vid); } catch { preYT = null; }
+  } catch { } finally { preBusy = false; }
+}
+// Swap to the player that already holds this song
+function swapYT(id, at) {
+  const old = ytPlayer; ytPlayer = ytPre; ytPre = old; preYT = null;
+  try { old.pauseVideo(); old.mute(); } catch { }
+  markActiveYT();
+  P.source = 'yt'; P.ytId = id; P.loading = true; P.needsTap = false; changed();
+  startedAt = Date.now(); captionsOffFor = null;
+  try { ytPlayer.seekTo(at > 1 ? at : 0, true); ytPlayer.unMute(); ytPlayer.setVolume(outVol() * 100); ytPlayer.playVideo(); } catch { }
+  emit('video-visible', true);
+}
 
-let ytRetried = false, resumeTries = 0, hiddenAt = 0, captionsOffFor = null;
+let ytRetried = false, resumeTries = 0, hiddenAt = 0, startedAt = 0, captionsOffFor = null;
 function noCaptions() {
   if (captionsOffFor === P.ytId) return; captionsOffFor = P.ytId;
   try { ytPlayer.unloadModule('captions'); ytPlayer.unloadModule('cc'); } catch { }
   try { ytPlayer.setOption('captions', 'track', {}); } catch { }
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) return;
-  hiddenAt = Date.now();
+  if (!document.hidden) { comeBack(); return; }
+  hiddenAt = Date.now(); leftAt = Date.now(); resumeTries = 0; wasAway = true;
+  saveNow(); // (the phone may close the app any moment now)
+  audioMode('playback');
   // Leaving the browser / locking the phone: keep going
   if (wantPlay && P.source === 'yt') setTimeout(() => { try { if (wantPlay && ytPlayer?.getPlayerState?.() !== 1) ytPlayer.playVideo(); } catch { } }, 500);
   if (wantPlay && P.source === 'local' && audio.paused) audio.play().catch(() => { });
   persist();
 });
+// ---------- Keep playing when you come back ----------
+// Leaving the app (switching apps, locking the phone, closing the tab) and coming back carries on with
+// the music if it was playing when you left. If the browser needs a tap first, one tap anywhere does it.
+let leftAt = 0, resumeOnLaunch = false, quietStart = false, autoResumeOn = true, tapArmed = false, wasAway = false;
+try { autoResumeOn = localStorage.getItem('bz_autoresume') !== '0'; } catch { }
+const setAutoResume = on => { autoResumeOn = !!on; try { localStorage.setItem('bz_autoresume', on ? '1' : '0'); } catch { } };
+const leavingNow = () => Date.now() - leftAt < 1500;
+// (focus moving into the YouTube video itself isn't leaving)
+window.addEventListener('blur', () => setTimeout(() => { if (document.activeElement?.tagName !== 'IFRAME') leftAt = Date.now(); }, 0));
+window.addEventListener('pagehide', () => { leftAt = Date.now(); wasAway = true; saveNow(); });
+document.addEventListener('freeze', () => { leftAt = Date.now(); wasAway = true; saveNow(); });
+window.addEventListener('pageshow', e => { if (e.persisted) comeBack(); });
+// (focus also comes back after a tap on the YouTube video itself — that isn't coming back to the app)
+window.addEventListener('focus', () => { if (!document.hidden && wasAway) comeBack(); });
+let backT = null;
+function comeBack() {
+  resumeTries = 0;
+  const away = wasAway; wasAway = false;
+  if (!away || !wantPlay || !autoResumeOn || !current()) return;
+  // paused on the YouTube video itself while the app was on screen (before leaving): that pause stands
+  if (P.source === 'yt' && ytPausedAt && ytPausedAt < hiddenAt && hiddenAt - ytPausedAt > 1500 && !P.playing) return;
+  clearTimeout(backT);
+  backT = setTimeout(() => {
+    if (!wantPlay || document.hidden) return;
+    if (P.source === 'yt') { try { const st = ytPlayer?.getPlayerState?.(); if (st === 2 || st === 5 || st === -1) ytPlayer.playVideo(); } catch { } }
+    else if (P.source === 'local' && audio.paused) audio.play().catch(() => blocked());
+    else if (!P.source) load(true);
+    // still silent a moment later: the browser wants a tap
+    setTimeout(() => {
+      if (!wantPlay || document.hidden || !current() || reallyPlaying()) return;
+      P.playing = false; P.loading = false; changed(); // show the true state (it may still say "playing" from before you left)
+      blocked();
+    }, 1800);
+  }, 150);
+}
+const reallyPlaying = () => {
+  if (P.source === 'yt') { try { const st = ytPlayer?.getPlayerState?.(); return st === 1 || st === 3; } catch { return P.playing; } }
+  if (P.source === 'local') return !audio.paused;
+  return false;
+};
+// The browser blocked starting on its own: the next tap anywhere carries on (and the app shows a Play button)
+function blocked() {
+  emit('resume-blocked');
+  if (tapArmed) return; tapArmed = true;
+  const go = e => {
+    off();
+    if (e.target?.closest?.('[data-p="toggle"],[data-p="next"],[data-p="prev"],.row,[data-act^="play"]')) return; // that tap already starts something
+    if (!P.playing && current()) play();
+  };
+  const off = () => { tapArmed = false; document.removeEventListener('pointerdown', go, true); document.removeEventListener('keydown', go, true); };
+  document.addEventListener('pointerdown', go, true); document.addEventListener('keydown', go, true);
+  setTimeout(off, 120e3);
+}
+// Called once the app is on screen after starting up
+function resumeLast() {
+  if (!resumeOnLaunch || !autoResumeOn || !current() || isOn()) return false;
+  resumeOnLaunch = false; quietStart = true;
+  play();
+  setTimeout(() => { if (quietStart && wantPlay && !P.playing && !P.needsTap) blocked(); }, 4500);
+  return true;
+}
 async function ytError(code) {
   const t = current(); if (!t) return;
   // 101/150 = embedding disabled by owner; try the other version, then re-search once
@@ -2116,7 +3199,7 @@ async function ytError(code) {
     ytRetried = true;
     try { const n = await yt.findForTrack(t, { force: true }); const id = n[P.mode] || n[other]; if (id && id !== P.ytId) return startYT(id); } catch { }
   }
-  P.error = 'YouTube won\'t play this one here (code ' + code + '). Set a different link from the ⋯ menu.';
+  P.error = 'YouTube won\'t play this one here.'; console.warn('YouTube error code', code);
   P.loading = false; changed();
   setTimeout(() => { if (P.error) next(); }, 2500);
 }
@@ -2134,15 +3217,22 @@ function startTick() {
     emit('time', P);
     updatePositionState();
     if (P.playing && ++tickN % 10 === 0) persist(); // remember the spot every ~5 s
+    // Get the next song ready: offline files a few seconds in, YouTube in the last 30 s
+    if (P.playing && P.time > 3 && (P.duration && P.duration - P.time < 30 || nextIsLocal())) preloadNext();
   }, 500);
 }
 
 let startWatch = null;
 async function startYT(id, start = 0) {
   P.source = 'yt'; P.ytId = id; P.loading = true; P.needsTap = false; changed();
+  startedAt = Date.now(); if (document.hidden) { resumeTries = 0; settleHidden(); }
   const pl = await loadYT();
+  if (preYT?.vid === id) preYT = null; // (it's playing here now)
   pl.loadVideoById(start > 1 ? { videoId: id, startSeconds: start } : id);
+  try { pl.unMute(); } catch { } // the waiting player mutes itself; YouTube remembers that, so always unmute the one playing
   pl.setVolume(outVol() * 100);
+  // Ask YouTube for its best stream (it still adapts to your connection)
+  try { pl.setPlaybackQuality(P.mode === 'video' ? 'hd1080' : 'highres'); } catch { }
   emit('video-visible', true);
   // Some phones (iPhone especially) only let YouTube start after you tap the video itself once.
   // If nothing has started after a few seconds, show the video so one tap starts it.
@@ -2151,7 +3241,7 @@ async function startYT(id, start = 0) {
   startWatch = setTimeout(() => {
     if (my !== loadToken || !wantPlay || P.source !== 'yt' || document.hidden) return;
     let st = -9; try { st = ytPlayer.getPlayerState(); } catch { }
-    if (st === -1 || st === 5 || st === 2 && !P.playing) { P.needsTap = true; P.loading = false; changed(); emit('needs-tap'); }
+    if (st === -1 || st === 5 || st === 2 && !P.playing) { P.needsTap = true; P.loading = false; changed(); if (quietStart) { quietStart = false; blocked(); } else emit('needs-tap'); }
   }, 3500);
 }
 // Load the YouTube player in the background right after start-up, so the first song starts instantly
@@ -2173,6 +3263,21 @@ async function load(autoplay = true) {
 
   // Offline file first (if user prefers it or we're offline)
   if (t.localFileId && (P.preferOffline || !navigator.onLine)) {
+    if (preLocal?.tid === t.id) {
+      // Already loaded behind the current song: swap and play straight away
+      const old = audio; audio = audioNext; audioNext = old;
+      old.pause(); old.removeAttribute('src'); try { old.load(); } catch { }
+      if (objUrl) URL.revokeObjectURL(objUrl);
+      objUrl = preLocal.url; preLocal = null;
+      P.source = 'local'; P.ytId = null;
+      emit('video-visible', false);
+      try { ytPlayer?.pauseVideo?.(); } catch { }
+      audio.volume = outVol();
+      try { audio.currentTime = at || 0; } catch { }
+      if (autoplay) audio.play().catch(() => { P.playing = false; changed(); if (quietStart) { quietStart = false; blocked(); } });
+      P.loading = false; changed(); startTick();
+      return;
+    }
     const f = await db.get('files', t.localFileId);
     if (my !== loadToken) return;
     if (f?.blob) {
@@ -2180,10 +3285,11 @@ async function load(autoplay = true) {
       objUrl = URL.createObjectURL(f.blob);
       P.source = 'local'; P.ytId = null;
       emit('video-visible', false);
-      audio.src = objUrl;
+      try { ytPlayer?.pauseVideo?.(); } catch { }
+      audio.src = objUrl; applySink(audio);
       audio.volume = outVol();
       if (at) audio.addEventListener('loadedmetadata', () => { try { audio.currentTime = at; } catch { } }, { once: true });
-      if (autoplay) audio.play().catch(() => { P.playing = false; changed(); });
+      if (autoplay) audio.play().catch(() => { P.playing = false; changed(); if (quietStart) { quietStart = false; blocked(); } });
       P.loading = false; changed(); startTick();
       return;
     }
@@ -2193,14 +3299,15 @@ async function load(autoplay = true) {
     setTimeout(() => my === loadToken && next(), 1500); return;
   }
   try {
-    const c = await yt.findForTrack(t);
+    const c = await yt.findForTrack(t, { need: P.mode });
     if (my !== loadToken) return;
     const id = c[P.mode] || c[P.mode === 'video' ? 'audio' : 'video'];
     if (!t.artwork) store.coverFromVideo(t.id, c.audio || c.video);
-    if (!id) throw new Error('No YouTube match found for this song. Use ⋯ → "Set YouTube link".');
-    if (!c[P.mode]) toast(`No ${P.mode === 'video' ? 'music video' : 'audio upload'} found — playing the other version`);
-    await startYT(id, at);
-    if (!autoplay) ytPlayer.pauseVideo();
+    if (!id) throw new Error(NO_MATCH);
+    if (!c[P.mode] && P.mode === 'video') toast('No music video found — playing the audio version'); // (audio quietly uses the music video when there's no audio upload)
+    if (preYT && preYT.tid === t.id && preYT.vid === id && ytPre) swapYT(id, at);
+    else await startYT(id, at);
+    if (!autoplay) { pausedDuring = my; ytPlayer.pauseVideo(); }
     startTick();
     prefetchNext(my);
   } catch (e) {
@@ -2213,42 +3320,74 @@ async function load(autoplay = true) {
 function prefetchNext(my) {
   setTimeout(() => {
     if (my !== loadToken || !navigator.onLine) return;
-    const around = [...P.queue.slice(P.cursor + 1, P.cursor + 4), ...(P.cursor > 0 ? [P.queue[P.cursor - 1]] : [])];
-    for (const q of around) {
+    const around = [...P.queue.slice(P.cursor + 1, P.cursor + 6), ...(P.cursor > 0 ? [P.queue[P.cursor - 1]] : [])];
+    // one after another (the very next song first), so they never compete with each other
+    (async () => { for (const q of around) {
+      if (my !== loadToken) return;
       const t = lib.tracks.get(q.id);
-      if (t && !(t.localFileId && P.preferOffline)) yt.findForTrack(t).catch(() => { });
-    }
-  }, 600);
+      if (t && !(t.localFileId && P.preferOffline)) await yt.findForTrack(t, { need: P.mode }).catch(() => { });
+    } })();
+  }, 300);
 }
+const nextIsLocal = () => { const i = nextIndex(); const t = i >= 0 && lib.tracks.get(P.queue[i]?.id); return !!(t && t.localFileId && (P.preferOffline || !navigator.onLine)); };
+// The queue changed (Play next, reorder, shuffle): look up the new next songs right away
+const queueChanged = () => { if (current()) prefetchNext(loadToken); };
 // Start looking up a song the moment the pointer rests on it, so tapping it plays right away
 function prefetch(id) {
   const t = lib.tracks.get(id);
-  if (t && navigator.onLine && !(t.localFileId && P.preferOffline)) yt.findForTrack(t).catch(() => { });
+  if (t && navigator.onLine && !(t.localFileId && P.preferOffline)) yt.findForTrack(t, { need: P.mode }).catch(() => { });
 }
 
+// Sleep timer: "stop at the end of this song"
+let stopAfterSong = false;
+const setStopAfterSong = on => { stopAfterSong = !!on; };
+const stopsAfterSong = () => stopAfterSong;
+// Sleep timer: gently fade the music out, then pause (the saved volume is never touched)
+let fadeT = null;
+function fadeOutAndPause(ms = 8000) {
+  clearInterval(fadeT);
+  const t0 = Date.now(), from = duckLevel;
+  fadeT = setInterval(() => {
+    const k = Math.min(1, (Date.now() - t0) / ms);
+    duckLevel = from * (1 - k); applyVol();
+    if (k >= 1) { clearInterval(fadeT); pause(); setTimeout(() => { duckLevel = 1; applyVol(); }, 400); emit('sleep-done'); }
+  }, 100);
+}
+const cancelFade = () => { if (fadeT) { clearInterval(fadeT); fadeT = null; duckLevel = 1; applyVol(); } };
 function ended() {
+  if (stopAfterSong) { stopAfterSong = false; seek(0); pause(); emit('sleep-done'); return; }
   if (P.repeat === 'one') { seek(0); play(); return; }
   next(true);
 }
-audio.addEventListener('ended', () => P.source === 'local' && ended());
-audio.addEventListener('play', () => { P.playing = true; changed(); });
-audio.addEventListener('pause', () => { if (isRerouting()) return; P.playing = false; changed(); });
-audio.addEventListener('error', () => { if (P.source === 'local') { P.error = 'Could not play the offline file.'; changed(); } });
+for (const el of [audio, audioNext]) {
+  el.addEventListener('ended', () => el === audio && P.source === 'local' && ended());
+  el.addEventListener('play', () => { if (el !== audio) return; P.playing = true; if (!tick) startTick(); changed(); });
+  el.addEventListener('pause', () => { if (el !== audio || isRerouting()) return; P.playing = false; if (!document.hidden && !leavingNow() && !el.ended && !fadeT) wantPlay = false; changed(); });
+  el.addEventListener('error', () => { if (el !== audio) { if (preLocal) { URL.revokeObjectURL(preLocal.url); preLocal = null; } return; } if (P.source === 'local') { P.error = 'Could not play the offline file.'; changed(); } });
+}
 
+// Play/pause update every button instantly (optimistic); the player then catches up.
 function play() {
   if (!current()) return;
-  wantPlay = true; audioMode('playback');
-  if (P.source === 'local') audio.play();
-  else if (P.source === 'yt' && ytPlayer) ytPlayer.playVideo();
+  wantPlay = true; pausedDuring = -1; audioMode('playback');
+  if (P.source === 'local') { P.playing = true; changed(); audio.play().catch(() => { P.playing = false; changed(); }); }
+  else if (P.source === 'yt' && ytPlayer) {
+    P.playing = true; P.error = ''; changed();
+    try { ytPlayer.playVideo(); } catch { }
+    // If the phone refused to start it, show the real state again
+    clearTimeout(verify);
+    verify = setTimeout(() => { let st = -9; try { st = ytPlayer.getPlayerState(); } catch { } if (wantPlay && st !== 1 && st !== 3) { P.playing = false; P.loading = false; changed(); } }, 2500);
+  }
   else load(true);
 }
 function pause() {
-  wantPlay = false;
+  // (only a pause made while the song is still starting is held when YouTube gets going)
+  wantPlay = false; pausedDuring = startedFor === loadToken ? -1 : loadToken; clearTimeout(verify); quietStart = false;
+  P.playing = false; P.loading = false; changed();
   if (P.source === 'local') audio.pause();
-  else if (ytPlayer?.pauseVideo) ytPlayer.pauseVideo();
-  P.playing = false; changed();
+  else if (ytPlayer?.pauseVideo) try { ytPlayer.pauseVideo(); } catch { }
 }
-const toggle = () => P.playing ? pause() : play();
+const toggle = () => isOn() ? pause() : play();
 
 function seek(sec) {
   if (!P.source) { resumeAt = sec; resumeFor = current()?.id || null; } // not started yet (e.g. after a refresh): start from here
@@ -2257,8 +3396,12 @@ function seek(sec) {
   P.time = sec; emit('time', P);
 }
 
+// Worth saving as a new playlist? Only a queue BAZINGA! made or one that's shuffled — a list playing
+// in its own order already exists as that playlist/album.
+const queueIsNew = () => P.queue.length > 1 && (P.origin === 'mix' || !!P.shuffle);
 function next(auto = false) {
   if (!P.queue.length) return;
+  if (!auto) noteSkip();
   if (P.cursor < P.queue.length - 1) P.cursor++;
   else if (P.repeat === 'all') P.cursor = 0;
   else {
@@ -2266,8 +3409,8 @@ function next(auto = false) {
     const plan = endHook?.(P.queue.map(q => q.id));
     if (plan?.ids?.length) {
       let list = plan.ids.filter(id => lib.tracks.has(id)).map(id => ({ id, user: false }));
-      if (plan.shuffle) list.sort(() => Math.random() - 0.5);
-      if (list.length) { P.queue = list; P.cursor = 0; if (plan.msg) toast(plan.msg); load(true); return; }
+      if (plan.shuffle) { resetSkips(); list = genreShuffle(list.map(q => q.id)).map(id => ({ id, user: false })); }
+      if (list.length) { P.queue = list; P.cursor = 0; P.origin = ''; if (plan.msg) toast(plan.msg); load(true); return; }
     }
     if (auto) { P.playing = false; wantPlay = false; changed(); }
     return;
@@ -2281,16 +3424,15 @@ function prev() {
 }
 
 // Replace the queue with a list and start at `start`
-function playList(ids, start = 0, { shuffle = P.shuffle } = {}) {
+function playList(ids, start = 0, { shuffle = P.shuffle, origin = '' } = {}) {
   ids = ids.filter(id => lib.tracks.has(id));
   if (!ids.length) return toast('Nothing to play');
   let list = ids.map(id => ({ id, user: false }));
   if (shuffle) {
-    const first = list.splice(start, 1)[0];
-    list.sort(() => Math.random() - 0.5);
-    list.unshift(first); start = 0;
+    resetSkips();
+    list = genreShuffle(ids, { first: ids[start] }).map(id => ({ id, user: false })); start = 0;
   }
-  P.queue = list; P.cursor = start; P.shuffle = shuffle;
+  P.queue = list; P.cursor = start; P.shuffle = shuffle; P.origin = origin;
   load(true);
 }
 
@@ -2303,8 +3445,15 @@ function addToQueue(ids, playNext = false) {
   let at = P.cursor + 1;
   if (!playNext) while (at < P.queue.length && P.queue[at].user) at++;
   P.queue.splice(at, 0, ...items);
-  persist(); changed();
+  persist(); changed(); queueChanged();
   toast(ids.length === 1 ? (playNext ? 'Playing next' : 'Added to queue') : `${ids.length} songs added to queue`);
+}
+// Quietly add songs to the end of the queue (used while the BAZINGA! mix is still being built)
+function appendToQueue(ids) {
+  ids = [].concat(ids).filter(id => lib.tracks.has(id) && !P.queue.some(q => q.id === id));
+  if (!ids.length) return;
+  P.queue.push(...ids.map(id => ({ id, user: false })));
+  persist(); changed();
 }
 function removeFromQueue(i) {
   if (i === P.cursor) return;
@@ -2319,7 +3468,7 @@ function moveInQueue(from, to) {
   if (P.cursor === from) P.cursor = to;
   else if (from < P.cursor && to >= P.cursor) P.cursor--;
   else if (from > P.cursor && to <= P.cursor) P.cursor++;
-  persist(); changed();
+  persist(); changed(); queueChanged();
 }
 function jumpTo(i) { P.cursor = i; load(true); }
 function clearQueue() { P.queue = P.queue.slice(0, P.cursor + 1); persist(); changed(); }
@@ -2327,22 +3476,19 @@ function clearUserQueue() { P.queue = P.queue.filter((q, i) => i <= P.cursor || 
 
 function setShuffle(v) {
   P.shuffle = v;
-  if (v && P.cursor >= 0) {
-    const rest = P.queue.slice(P.cursor + 1).sort(() => Math.random() - 0.5);
-    P.queue = [...P.queue.slice(0, P.cursor + 1), ...rest];
-  }
-  persist(); changed();
+  if (v && P.cursor >= 0) { resetSkips(); reshuffleRest(); }
+  persist(); changed(); queueChanged();
 }
 function cycleRepeat() { P.repeat = { off: 'all', all: 'one', one: 'off' }[P.repeat]; persist(); changed(); }
 function setVolume(v) { P.volume = v; duckLevel = 1; applyVol(); persist(); changed(); }
 function applyVol() { audio.volume = outVol(); try { ytPlayer?.setVolume?.(outVol() * 100); } catch { } }
-// Quietly dip the music (voice assistant) without touching the saved volume
-function duck(on) { duckLevel = on ? Math.min(1, 0.25 / Math.max(P.volume, 0.01)) : 1; applyVol(); }
+// Silence the music while the voice assistant is on screen, without touching the saved volume
+function duck(on) { duckLevel = on ? 0 : 1; applyVol(); }
 
 // Switch between music video and audio-only version, keeping position
 async function setMode(mode) {
   if (mode === P.mode) return;
-  P.mode = mode; persist(); changed();
+  P.mode = mode; preYT = null; persist(); changed(); queueChanged();
   const t = current();
   if (t && P.source === 'yt') {
     const at = P.time, wasPlaying = P.playing;
@@ -2364,6 +3510,18 @@ function refreshOutput() {
   else if (P.source === 'yt' && ytPlayer) { try { ytPlayer.pauseVideo(); setTimeout(() => ytPlayer.playVideo(), 160); } catch { } }
 }
 const isRerouting = () => Date.now() - rerouting < 1500;
+// Away from the app (screen locked / another app): if the phone kept YouTube paused, say so — the lock
+// screen / Control Center / notification then shows ▶ Play (not a Pause that does nothing), and one tap
+// there carries on with the song (or starts the next one, if it was waiting). Coming back resumes too.
+let bgSettle = 0;
+function settleHidden() {
+  clearTimeout(bgSettle);
+  bgSettle = setTimeout(() => {
+    if (!document.hidden || P.source !== 'yt' || !ytPlayer) return;
+    let st = -9; try { st = ytPlayer.getPlayerState(); } catch { }
+    if (st !== 1 && st !== 3 && (P.playing || P.loading)) { P.playing = false; P.loading = false; changed(); updatePositionState(); }
+  }, 2500);
+}
 
 // ---------- Lock screen / media keys ----------
 function setMediaSession(t) {
@@ -2371,7 +3529,7 @@ function setMediaSession(t) {
   try {
     navigator.mediaSession.metadata = new MediaMetadata({
       title: t.title, artist: t.artist, album: t.album || '',
-      artwork: t.artwork && !t.artwork.startsWith('data:') ? [{ src: t.artwork, sizes: '600x600', type: 'image/jpeg' }] : [{ src: 'icons/icon-512.png', sizes: '512x512', type: 'image/png' }]
+      artwork: t.artwork && !t.artwork.startsWith('data:') ? [{ src: t.artwork, sizes: '600x600', type: 'image/jpeg' }] : [{ src: logoSrc('icon-512'), sizes: '512x512', type: 'image/png' }]
     });
   } catch { }
 }
@@ -2394,11 +3552,132 @@ function updatePositionState() {
 // Stop everything (used when deleting the account)
 function stopAll() {
   loadToken++; wantPlay = false; audio.pause(); audio.removeAttribute('src');
-  try { ytPlayer?.stopVideo?.(); } catch { }
+  try { ytPlayer?.stopVideo?.(); ytPre?.stopVideo?.(); } catch { }
+  preYT = null; if (preLocal) { URL.revokeObjectURL(preLocal.url); preLocal = null; } audioNext.removeAttribute('src');
   P.queue = []; P.cursor = -1; P.playing = false; changed();
 }
 
-return { P, setEndHook, audioMode, current, restore, warmup, prefetch, play, pause, toggle, seek, next, prev, playList, addToQueue, removeFromQueue, moveInQueue, jumpTo, clearQueue, clearUserQueue, setShuffle, cycleRepeat, setVolume, duck, setMode, setPreferOffline, reloadCurrent, refreshOutput, stopAll };
+// ---------- Audio output: speakers, Bluetooth headphones, AirPlay ----------
+// Songs BAZINGA! plays itself (offline files) can be sent to any output the browser lists (setSinkId).
+// YouTube plays inside its own frame, which always uses the system's output, so for YouTube we show the
+// quickest way to switch it on this device (and AirPlay's picker on Apple devices).
+const OUT_KEY = 'bz_out';
+let outId = ''; try { outId = localStorage.getItem(OUT_KEY) || ''; } catch { }
+const canPickOutput = () => typeof HTMLMediaElement !== 'undefined' && 'setSinkId' in HTMLMediaElement.prototype && !!navigator.mediaDevices?.enumerateDevices;
+const canSelectOutput = () => !!navigator.mediaDevices?.selectAudioOutput;
+const canAirPlay = () => !!window.WebKitPlaybackTargetAvailabilityEvent && 'webkitShowPlaybackTargetPicker' in HTMLMediaElement.prototype;
+const outputId = () => outId;
+async function applySink(el) {
+  if (!canPickOutput() || !el) return;
+  try { if ((el.sinkId || '') !== outId) await el.setSinkId(outId); }
+  catch (e) { if (outId && (e.name === 'NotFoundError' || e.name === 'AbortError')) { outId = ''; try { localStorage.removeItem(OUT_KEY); } catch { } } }
+}
+// Every audio output the browser shows (names appear once the browser has allowed the microphone or an output once)
+async function listOutputs() {
+  try { return (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audiooutput' && d.deviceId !== 'communications'); } catch { return []; }
+}
+const outputsNamed = async () => (await listOutputs()).some(d => d.label);
+async function setOutput(id) {
+  outId = !id || id === 'default' ? '' : id;
+  try { if (outId) localStorage.setItem(OUT_KEY, outId); else localStorage.removeItem(OUT_KEY); } catch { }
+  await Promise.all([applySink(audio), applySink(audioNext)]);
+  refreshOutput(); emit('output', outId);
+}
+// Firefox: the browser's own device chooser
+async function chooseOutput() { const d = await navigator.mediaDevices.selectAudioOutput(); await setOutput(d.deviceId); return d; }
+// Chrome/Edge only share speaker names after the microphone has been allowed once. Opened and closed straight away.
+async function unlockOutputNames() {
+  const st = await navigator.mediaDevices.getUserMedia({ audio: true });
+  st.getTracks().forEach(t => t.stop());
+  setTimeout(refreshOutput, 300); // headphones go back to full-quality music sound
+}
+// Safari (iPhone, iPad, Mac): Apple's AirPlay / Bluetooth picker
+function airplay() {
+  const el = audio.src ? audio : (() => { if (!audioNext.src) audioNext.src = 'media/awake.mp4'; return audioNext; })();
+  try { el.webkitShowPlaybackTargetPicker(); return true; } catch { return false; }
+}
+// Headphones connected or disconnected: restart the sound in place so it moves to the new output straight away
+let lastOuts = null;
+async function outputsChanged() {
+  const now = await listOutputs(), ids = new Set(now.map(d => d.deviceId));
+  if (outId && !ids.has(outId)) { outId = ''; try { localStorage.removeItem(OUT_KEY); } catch { } await Promise.all([applySink(audio), applySink(audioNext)]); toast('Audio output disconnected. Playing on this device'); }
+  const added = lastOuts ? now.filter(d => d.label && d.deviceId !== 'default' && !lastOuts.has(d.deviceId)) : [];
+  lastOuts = ids;
+  setTimeout(refreshOutput, 400);
+  if (added.length) emit('output-added', added[0]);
+  emit('output', outId);
+}
+try { navigator.mediaDevices?.addEventListener?.('devicechange', outputsChanged); listOutputs().then(l => { lastOuts = new Set(l.map(d => d.deviceId)); }); } catch { }
+applySink(audio); applySink(audioNext);
+
+// ---------- Shuffle by genre ----------
+// Shuffle plays songs in little runs of 3 from the same genre, and moves on to a similar genre next
+// (Hip-Hop → R&B → Soul…), so it flows like a DJ set instead of jumping around. Skip one genre more
+// than 5 times and the rest of the shuffle plays less of it (one song at a time, mostly later on).
+const NEAR = {
+  'Hip-Hop/Rap': ['R&B', 'Afrobeats', 'Reggae', 'Pop', 'Electronic'], 'R&B': ['Hip-Hop/Rap', 'Soul', 'Pop', 'Afrobeats', 'Gospel'],
+  'Soul': ['R&B', 'Jazz', 'Blues', 'Gospel'], 'Pop': ['R&B', 'K-Pop', 'Electronic', 'Rock', 'Latin'], 'K-Pop': ['Pop', 'Electronic', 'R&B'],
+  'Electronic': ['Pop', 'Hip-Hop/Rap', 'Latin', 'Afrobeats', 'K-Pop'], 'Afrobeats': ['Reggae', 'Hip-Hop/Rap', 'R&B', 'Latin', 'World'],
+  'Reggae': ['Afrobeats', 'Latin', 'Hip-Hop/Rap'], 'Latin': ['Reggae', 'Pop', 'Afrobeats', 'Electronic'], 'Rock': ['Metal', 'Pop', 'Folk', 'Blues'],
+  'Metal': ['Rock'], 'Folk': ['Country', 'Rock', 'Soundtrack'], 'Country': ['Folk', 'Rock', 'Blues'], 'Jazz': ['Blues', 'Soul', 'Classical'],
+  'Blues': ['Jazz', 'Soul', 'Rock', 'Country'], 'Classical': ['Soundtrack', 'Jazz'], 'Soundtrack': ['Classical', 'Pop'], 'Gospel': ['Soul', 'R&B'],
+  'World': ['Afrobeats', 'Latin', 'Folk'], 'Kids': ['Holiday', 'Soundtrack'], 'Holiday': ['Kids', 'Pop'], 'Comedy': []
+};
+const near = (a, b) => (NEAR[a] || []).includes(b) || (NEAR[b] || []).includes(a);
+const RUN = 3;
+let skips = new Map(), lessOf = new Set();
+function resetSkips() { skips = new Map(); lessOf = new Set(); }
+const gOf = id => genreOf(lib.tracks.get(id)) || '';
+function mix(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.random() * (i + 1) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; }
+// ids → shuffled ids in genre runs. first: song that must play first; prev: genre playing right now.
+function genreShuffle(ids, { first = null, prev = null, prevRun = 1 } = {}) {
+  const buckets = new Map();
+  for (const id of ids) { if (id === first) continue; const g = gOf(id); (buckets.get(g) || buckets.set(g, []).get(g)).push(id); }
+  for (const b of buckets.values()) mix(b);
+  const size = new Map([...buckets].map(([g, v]) => [g, v.length]));
+  const out = []; let cur = prev, run = prev == null ? 0 : prevRun; // (the song playing now counts toward its run)
+  if (first && lib.tracks.has(first)) { out.push(first); cur = gOf(first); run = 1; }
+  const runFor = g => lessOf.has(g) ? 1 : RUN;
+  while (out.length < ids.length) {
+    const b = buckets.get(cur);
+    if (b?.length && run < runFor(cur)) { out.push(b.pop()); run++; continue; }
+    // next genre: similar ones are much more likely, never the same genre twice in a row if there's a choice,
+    // genres you keep skipping only once the others are mostly done
+    const left = [...buckets].filter(([, v]) => v.length);
+    if (!left.length) break;
+    const pool = left.length > 1 ? left.filter(([g]) => g !== cur) : left;
+    let tot = 0;
+    // (a genre that's falling behind gets a boost, so no genre piles up at the end — except ones you skip)
+    const w = pool.map(([g, v]) => { const f = v.length / size.get(g); const x = (cur == null ? 1 : g && cur && near(cur, g) ? 4 : 1) * v.length * f * f * f * (lessOf.has(g) ? 0.04 : 1); tot += x; return x; });
+    let r = Math.random() * tot, k = 0;
+    while (k < w.length - 1 && (r -= w[k]) > 0) k++;
+    cur = pool[k][0]; run = 0;
+  }
+  return out;
+}
+// Re-shuffle everything after the current song (songs you queued yourself stay first, in order)
+function reshuffleRest() {
+  const head = P.queue.slice(0, P.cursor + 1), rest = P.queue.slice(P.cursor + 1);
+  const mine = rest.filter(q => q.user), others = rest.filter(q => !q.user).map(q => q.id);
+  const cur = current();
+  const g = cur ? gOf(cur.id) : null;
+  P.queue = [...head, ...mine, ...genreShuffle(others, { prev: g, prevRun: lessOf.has(g) ? 99 : 1 }).map(id => ({ id, user: false }))];
+}
+// Skipping: tapping Next before most of the song has played (shuffle only)
+function noteSkip() {
+  const t = current(); if (!P.shuffle || !t) return;
+  const played = P.time || 0, dur = P.duration || (t.durationMs || 0) / 1000;
+  if (dur ? played > dur * 0.6 : played > 90) return; // (listened to most of it: not a skip)
+  const g = genreOf(t); if (!g || lessOf.has(g)) return;
+  const n = (skips.get(g) || 0) + 1; skips.set(g, n);
+  if (n > 5) {
+    lessOf.add(g);
+    reshuffleRest(); persist(); queueChanged();
+    toast(`Playing less ${g} for the rest of this shuffle`);
+  }
+}
+
+return { NO_MATCH, P, isOn, setEndHook, audioMode, current, syncState, lastActive, adopt, restore, setAutoResume, resumeLast, warmup, prefetch, setStopAfterSong, stopsAfterSong, fadeOutAndPause, cancelFade, play, pause, toggle, seek, queueIsNew, next, prev, playList, addToQueue, appendToQueue, removeFromQueue, moveInQueue, jumpTo, clearQueue, clearUserQueue, setShuffle, cycleRepeat, setVolume, duck, setMode, setPreferOffline, reloadCurrent, refreshOutput, stopAll, canPickOutput, canSelectOutput, canAirPlay, outputId, listOutputs, outputsNamed, setOutput, chooseOutput, unlockOutputNames, airplay, genreShuffle };
 })();
 // ---------- backup.js ----------
 const __m_backup = (() => {
@@ -2408,20 +3687,17 @@ const __m_backup = (() => {
 //    so it survives even if the browser's data is wiped.
 //  • One-tap download / restore of a .json backup file on every browser.
 const { db, kv } = __m_db;
-const { debounce, emit, downloadBlob, on, toast } = __m_util;
+const { emit, downloadBlob, on, toast } = __m_util;
 
 const KEEP = 5;
 const fsSupported = 'showSaveFilePicker' in window;
 
 async function snapshot() {
-  const [tracks, albums, playlists] = await Promise.all([db.all('tracks'), db.all('albums'), db.all('playlists')]);
-  const ytKeys = await db.keys('ytcache');
-  const ytVals = await db.all('ytcache');
+  const [tracks, albums, playlists, ytKeys, ytVals, profile, settings, player] = await Promise.all([
+    db.all('tracks'), db.all('albums'), db.all('playlists'), db.keys('ytcache'), db.all('ytcache'), kv.get('profile'), kv.get('settings'), kv.get('player')]);
   return {
     app: 'BAZINGA', version: 1, createdAt: new Date().toISOString(),
-    profile: await kv.get('profile'),
-    settings: await kv.get('settings'),
-    player: await kv.get('player'),
+    profile, settings, player,
     tracks: tracks.map(t => ({ ...t, localFileId: undefined, hadLocalFile: !!t.localFileId || t.hadLocalFile })),
     albums, playlists,
     ytcache: ytKeys.map((k, i) => [k, ytVals[i]])
@@ -2440,46 +3716,72 @@ async function restore(data) {
   }));
   await db.putMany('albums', data.albums || []);
   await db.putMany('playlists', data.playlists || []);
-  for (const [k, v] of data.ytcache || []) await db.put('ytcache', v, k);
+  { const yc = data.ytcache || []; for (let i = 0; i < yc.length; i += 500) await putPairs('ytcache', yc.slice(i, i + 500)); }
   if (data.profile) await kv.set('profile', data.profile);
   if (data.settings) await kv.set('settings', data.settings);
   if (data.player) await kv.set('player', data.player);
 }
 
-async function writeInternal(snap) {
+const putPairs = (store, pairs) => Promise.all(pairs.map(([k, v]) => db.put(store, v, k)));
+// The snapshot itself is kept apart from its summary, so listing snapshots (Settings) and keeping only the
+// newest 5 never has to load every old copy of the library into memory.
+const dataKey = id => 'bkdata:' + id;
+async function writeInternal(snap, size) {
   const id = 'bk_' + Date.now();
-  await db.put('backups', { id, ts: Date.now(), size: JSON.stringify(snap).length, counts: { tracks: snap.tracks.length, playlists: snap.playlists.length, albums: snap.albums.length }, data: snap });
-  const all = (await db.all('backups')).sort((a, b) => b.ts - a.ts);
-  for (const old of all.slice(KEEP)) await db.del('backups', old.id);
+  await kv.set(dataKey(id), snap);
+  await db.put('backups', { id, ts: Date.now(), size, counts: { tracks: snap.tracks.length, playlists: snap.playlists.length, albums: snap.albums.length } });
+  const ids = (await db.keys('backups')).sort((a, b) => (+String(b).slice(3) || 0) - (+String(a).slice(3) || 0));
+  for (const old of ids.slice(KEEP)) { await db.del('backups', old); await kv.del(dataKey(old)); }
 }
 
 let fileState = 'none'; // none | ok | needs-permission | error
 const linkedFileState = () => fileState;
 
-async function writeFile(snap) {
+async function writeFile(json) {
   const h = await kv.get('backupHandle');
   if (!h) { fileState = 'none'; return; }
   const perm = await h.queryPermission({ mode: 'readwrite' });
   if (perm !== 'granted') { fileState = 'needs-permission'; emit('backup-state'); return; }
   try {
     const w = await h.createWritable();
-    await w.write(JSON.stringify(snap));
+    await w.write(json);
     await w.close();
     fileState = 'ok';
   } catch (e) { fileState = 'error'; console.warn(e); }
 }
 
+let running = null, again = false;
 async function runBackup() {
-  const profile = await kv.get('profile');
-  if (!profile) return; // no account yet
-  const snap = await snapshot();
-  await writeInternal(snap);
-  if (fsSupported) await writeFile(snap);
-  await kv.set('lastBackup', Date.now());
-  emit('backup-state');
+  if (running) { again = true; return running; } // one at a time; a change during a backup gets one more pass
+  running = (async () => {
+    do {
+      again = false;
+      const profile = await kv.get('profile');
+      if (!profile) return; // no account yet
+      const snap = await snapshot();
+      const json = JSON.stringify(snap); // once, for both the size and the linked file
+      await writeInternal(snap, json.length);
+      if (fsSupported) await writeFile(json);
+      await kv.set('lastBackup', Date.now());
+      emit('backup-state');
+    } while (again);
+  })().finally(() => { running = null; });
+  return running;
 }
 
-const scheduled = debounce(runBackup, 4000);
+// Backups wait for a quiet moment: a few seconds after you change something (a minute for background
+// tidying like genres and covers), never more than 2 minutes behind, and only when the device is idle.
+const idle = fn => (window.requestIdleCallback ? requestIdleCallback(fn, { timeout: 4000 }) : setTimeout(fn, 200));
+let dueAt = 0, firstDirty = 0, timer = 0;
+function scheduled(why) {
+  const now = Date.now();
+  if (!firstDirty) firstDirty = now;
+  const wait = why === 'enrich' || why === 'yt' ? 60e3 : 8e3;
+  const at = Math.min(now + wait, firstDirty + 120e3);
+  if (dueAt && dueAt <= at && timer) return;
+  dueAt = at; clearTimeout(timer);
+  timer = setTimeout(() => { timer = 0; dueAt = 0; firstDirty = 0; idle(() => runBackup().catch(e => console.warn('backup failed', e))); }, Math.max(0, at - now));
+}
 function startAuto() {
   on('dirty', scheduled);
   // Also back up when the app is hidden/closed so nothing is lost
@@ -2516,245 +3818,260 @@ async function download() {
   emit('backup-state');
 }
 
-const listInternal = async () => (await db.all('backups')).sort((a, b) => b.ts - a.ts);
-async function restoreInternal(id) { const b = await db.get('backups', id); if (b) await restore(b.data); }
+const listInternal = async () => (await db.all('backups')).map(({ data, ...meta }) => meta).sort((a, b) => b.ts - a.ts);
+async function restoreInternal(id) { const b = await db.get('backups', id); if (!b) return; await restore(b.data || await kv.get(dataKey(id))); }
 async function restoreFromFile(file) { await restore(JSON.parse(await file.text())); }
 
 return { fsSupported, snapshot, restore, linkedFileState, runBackup, startAuto, linkFile, regrant, unlinkFile, download, listInternal, restoreInternal, restoreFromFile };
 })();
-// ---------- cloud.js ----------
-const __m_cloud = (() => {
-// Optional BAZINGA! accounts, powered by Supabase (Auth + Database + Storage).
-// A tiny built-in client for Supabase's documented REST APIs — no extra library to download.
-// Sign-in methods: Google, Discord, email + password (with email verification and password reset).
-// Uses the secure PKCE flow; sessions are kept on this device and refreshed automatically.
-const { kv } = __m_db;
-const { emit } = __m_util;
-
-let URL_ = '', KEY = '';
-let session = null; // {access_token, refresh_token, expires_at(ms), user}
-
-function configure(url, anonKey) { URL_ = (url || '').replace(/\/$/, ''); KEY = anonKey || ''; }
-const configured = () => !!(URL_ && KEY);
-const user = () => session?.user || null;
-const signedIn = () => !!session?.user;
-const redirectBase = () => location.origin + location.pathname;
-
-const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-async function newPkce() {
-  const verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
-  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
-  try { localStorage.setItem('bz_sb_verifier', verifier); } catch { }
-  return challenge;
-}
-
-function errText(d, status) {
-  const code = d?.error_code || d?.code || d?.error;
-  const msg = d?.msg || d?.error_description || d?.message || '';
-  const nice = {
-    invalid_credentials: 'Wrong email or password.', invalid_grant: 'Wrong email or password.',
-    email_not_confirmed: 'Please verify your email first — check your inbox (and spam folder).',
-    user_already_exists: 'An account with this email already exists. Try logging in.', email_exists: 'An account with this email already exists. Try logging in.',
-    weak_password: 'That password is too weak — use at least 8 characters with a mix of letters and numbers.',
-    over_email_send_rate_limit: 'Too many emails were sent just now. Please wait a few minutes and try again.',
-    over_request_rate_limit: 'Too many attempts. Please wait a minute and try again.',
-    email_address_invalid: 'That email address doesn\'t look right.', validation_failed: msg || 'Please check the details you entered.',
-    signup_disabled: 'New sign-ups are turned off right now.', provider_disabled: 'That sign-in method isn\'t turned on yet.',
-    same_password: 'Your new password must be different from the old one.'
-  };
-  if (/invalid login credentials/i.test(msg)) return nice.invalid_credentials;
-  if (/email not confirmed/i.test(msg)) return nice.email_not_confirmed;
-  if (/already registered/i.test(msg)) return nice.user_already_exists;
-  const e = new Error(nice[code] || msg || `Account service error (${status})`);
-  e.code = code; e.status = status;
-  return e.message;
-}
-async function req(method, path, { body, auth = false, query = {}, headers = {}, raw = false } = {}) {
-  if (!configured()) throw new Error('Accounts aren\'t set up for this copy of BAZINGA! yet.');
-  if (auth) await fresh();
-  const q = new URLSearchParams(query).toString();
-  const r = await fetch(`${URL_}${path}${q ? (path.includes('?') ? '&' : '?') + q : ''}`, {
-    method,
-    headers: { apikey: KEY, ...(auth && session ? { Authorization: 'Bearer ' + session.access_token } : { Authorization: 'Bearer ' + KEY }), ...(body !== undefined && !(body instanceof Blob) ? { 'Content-Type': 'application/json' } : {}), ...headers },
-    body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body)
-  });
-  if (raw) { if (!r.ok) { const d = await r.json().catch(() => ({})); const e = new Error(errText(d, r.status)); e.status = r.status; throw e; } return r; }
-  const text = await r.text();
-  let d = {}; try { d = text ? JSON.parse(text) : {}; } catch { d = { msg: text }; }
-  if (!r.ok) { const e = new Error(errText(d, r.status)); e.status = r.status; e.code = d?.error_code || d?.code || d?.error; throw e; }
-  return d;
-}
-
-async function setSession(d) {
-  if (!d?.access_token) return;
-  session = { access_token: d.access_token, refresh_token: d.refresh_token, expires_at: Date.now() + (d.expires_in || 3600) * 1000 - 60e3, user: d.user || session?.user };
-  if (!session.user) session.user = await req('GET', '/auth/v1/user', { auth: true });
-  await kv.set('sbSession', session);
-  emit('account', session.user);
-}
-let refreshing = null;
-async function fresh() {
-  if (!session) return;
-  if (Date.now() < session.expires_at) return;
-  if (!refreshing) refreshing = (async () => {
-    try {
-      const d = await fetch(`${URL_}/auth/v1/token?grant_type=refresh_token`, { method: 'POST', headers: { apikey: KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: session.refresh_token }) });
-      if (d.status === 400 || d.status === 401) { await clearSession(); throw new Error('Your session expired — please log in again.'); }
-      if (!d.ok) throw new Error('offline');
-      await setSession(await d.json());
-    } finally { refreshing = null; }
-  })();
-  return refreshing;
-}
-async function clearSession() { session = null; await kv.del('sbSession'); emit('account', null); }
-
-async function restore() {
-  const s = await kv.get('sbSession');
-  if (s?.user) { session = s; emit('account', s.user); fresh().catch(() => { }); }
-}
-
-// ---------- sign-in methods ----------
-async function signInWithProvider(provider) { // 'google' | 'discord'
-  if (!configured()) throw new Error('Accounts aren\'t set up for this copy of BAZINGA! yet.');
-  if (!location.protocol.startsWith('http')) throw new Error('Signing in only works on the hosted (GitHub Pages) version of BAZINGA!.');
-  const challenge = await newPkce();
-  const p = new URLSearchParams({ provider, redirect_to: redirectBase() + '?auth=sb', code_challenge: challenge, code_challenge_method: 's256' });
-  if (provider === 'google') p.set('scopes', 'email profile');
-  if (provider === 'discord') p.set('scopes', 'identify email');
-  location.href = `${URL_}/auth/v1/authorize?${p}`;
-}
-async function signUp(email, password, username) {
-  const challenge = await newPkce();
-  const d = await req('POST', '/auth/v1/signup', { query: { redirect_to: redirectBase() + '?auth=sb' }, body: { email, password, data: { username }, code_challenge: challenge, code_challenge_method: 's256' } });
-  if (d.access_token) { await setSession(d); return { needsVerify: false }; } // email confirmation turned off
-  return { needsVerify: true };
-}
-async function signInWithPassword(email, password) {
-  await setSession(await req('POST', '/auth/v1/token?grant_type=password', { body: { email, password } }));
-}
-async function resendVerification(email) {
-  await req('POST', '/auth/v1/resend', { query: { redirect_to: redirectBase() + '?auth=sb' }, body: { type: 'signup', email } });
-}
-async function sendPasswordReset(email) {
-  const challenge = await newPkce();
-  await req('POST', '/auth/v1/recover', { query: { redirect_to: redirectBase() + '?auth=sb&type=recovery' }, body: { email, code_challenge: challenge, code_challenge_method: 's256' } });
-}
-async function updatePassword(password) {
-  const u = await req('PUT', '/auth/v1/user', { auth: true, body: { password } });
-  if (session) { session.user = u; await kv.set('sbSession', session); }
-}
-async function signOut() {
-  try { if (session) await req('POST', '/auth/v1/logout', { auth: true, query: { scope: 'local' } }); } catch { }
-  await clearSession();
-}
-
-// Finish a sign-in that came back from Google/Discord or from an email link.
-// Returns {kind: 'signin'|'recovery'|'verified'} or null if this page load isn't a sign-in return.
-async function handleRedirect() {
-  const q = new URLSearchParams(location.search);
-  if (q.get('auth') !== 'sb') return null;
-  const hash = new URLSearchParams(location.hash.replace(/^#/, ''));
-  const clean = () => history.replaceState(null, '', redirectBase() + (location.hash.startsWith('#/') ? location.hash : '#/home'));
-  const err = q.get('error_description') || hash.get('error_description') || q.get('error') || hash.get('error');
-  if (err) { clean(); throw new Error(/expired|invalid/i.test(err) ? 'That link has expired or was already used. Request a new one.' : err.replace(/\+/g, ' ')); }
-  const code = q.get('code');
-  const type = q.get('type');
-  let verifier = null; try { verifier = localStorage.getItem('bz_sb_verifier'); } catch { }
-  if (!code) {
-    // Older-style link that puts the session in the URL hash
-    if (hash.get('access_token')) { await setSession({ access_token: hash.get('access_token'), refresh_token: hash.get('refresh_token'), expires_in: +hash.get('expires_in') || 3600 }); clean(); return { kind: hash.get('type') === 'recovery' ? 'recovery' : 'signin' }; }
-    clean(); return null;
-  }
-  try {
-    if (!verifier) throw Object.assign(new Error('no verifier'), { noVerifier: true });
-    const d = await req('POST', '/auth/v1/token?grant_type=pkce', { body: { auth_code: code, code_verifier: verifier } });
-    try { localStorage.removeItem('bz_sb_verifier'); } catch { }
-    await setSession(d);
-    clean();
-    return { kind: type === 'recovery' ? 'recovery' : 'signin' };
-  } catch (e) {
-    clean();
-    // The email was verified, but the link was opened on a different device/browser than sign-up
-    if (e.noVerifier || /verifier|flow state/i.test(e.message)) return { kind: 'verified' };
-    throw e;
-  }
-}
-
-// ---------- database (profiles) ----------
-async function getProfile() {
-  const rows = await req('GET', '/rest/v1/profiles', { auth: true, query: { id: 'eq.' + user().id, select: '*' } });
-  return rows[0] || null;
-}
-async function saveProfile(patch) {
-  const rows = await req('POST', '/rest/v1/profiles', { auth: true, headers: { Prefer: 'resolution=merge-duplicates,return=representation' }, body: { id: user().id, ...patch, updated_at: new Date().toISOString() } });
-  return rows[0];
-}
-// Public (signed-out) read, e.g. the tippers leaderboard
-async function publicRpc(fn, args = {}) { return req('POST', '/rest/v1/rpc/' + fn, { body: args }); }
-async function rpc(fn, args = {}) { return req('POST', '/rest/v1/rpc/' + fn, { auth: true, body: args }); }
-
-// ---------- storage (the synced library file) ----------
-async function uploadFile(bucket, path, blob) {
-  return req('POST', `/storage/v1/object/${bucket}/${path}`, { auth: true, body: blob, headers: { 'x-upsert': 'true', 'Content-Type': blob.type || 'application/octet-stream', 'cache-control': 'no-cache' } });
-}
-async function downloadFile(bucket, path) {
-  const r = await req('GET', `/storage/v1/object/authenticated/${bucket}/${path}`, { auth: true, raw: true });
-  return r.blob();
-}
-async function deleteFiles(bucket, paths) {
-  if (!paths.length) return;
-  return req('DELETE', `/storage/v1/object/${bucket}`, { auth: true, body: { prefixes: paths } });
-}
-async function listFiles(bucket, prefix) {
-  return req('POST', `/storage/v1/object/list/${bucket}`, { auth: true, body: { prefix, limit: 100, offset: 0 } });
-}
-
-return { configure, configured, user, signedIn, redirectBase, restore, signInWithProvider, signUp, signInWithPassword, resendVerification, sendPasswordReset, updatePassword, signOut, handleRedirect, getProfile, saveProfile, publicRpc, rpc, uploadFile, downloadFile, deleteFiles, listFiles };
-})();
 // ---------- sync.js ----------
 const __m_sync = (() => {
-// Cross-device sync for signed-in users.
-// The whole library (songs, likes, playlists, albums, YouTube matches, settings) is saved as one
-// compressed file in the user's private Supabase Storage folder. Every change bumps a revision
-// number in their profile; devices compare revisions, download what's new, MERGE it with what
-// they have (newest edit wins per item, likes merge separately, deletions are remembered), and
-// upload the result. Two devices saving at the same moment can't overwrite each other: the
-// revision bump only succeeds if nobody else saved in between, otherwise we merge and retry.
-const { db, kv } = __m_db;
-const { emit, on, debounce, sleep } = __m_util;
-const cloud = __m_cloud;
+// No-login, no-setup device sync.
+// A "sync key" (a long random secret made on the first device) is the only thing that ties
+// devices together. Other devices and browsers join by scanning a QR code, opening a link, or
+// typing a short code that works for 15 minutes. Nothing about the person is ever asked for.
+//
+// Transport: the free public ntfy.sh relay (no account, nothing for the app owner to set up).
+// The whole library (songs, likes, playlists, albums, YouTube matches, name & picture) is
+// compressed and ENCRYPTED on the device with a key derived from the sync key, then posted to a
+// topic whose name is a one-way hash of that key. ntfy.sh only ever sees unreadable bytes.
+// Copies on the relay last about 3 hours. Changes (a like, a playlist edit, a setting…) go out right away
+// as a small "delta" with only what changed, and every linked device that's open hears about it within
+// seconds (live connection to the relay). The whole library is re-sent every couple of hours so a
+// complete copy is always there for devices that were closed. Devices merge whatever is newer
+// (newest edit wins per item, likes merge separately, deletions are remembered).
+// What's playing (song, spot, queue) travels too, so you can continue on another device.
+const { db, kv, SYNC_KV, onSyncedKvChange } = __m_db;
+const { emit, on, debounce } = __m_util;
 const store = __m_store;
 const backup = __m_backup;
+const player = __m_player;
 
-const BUCKET = 'libraries';
 const S = { status: 'off', lastSync: 0, error: '', rev: 0 };
 const state = () => S;
-let st = null; // persisted per user: {rev, hash}
-let running = null, again = false, started = false, timer = null;
+let link = null;         // { secret, since, lastId, lastTs, pubTs, hash }
+let keys = null;         // { id, key } derived from link.secret
+let running = null, again = false, started = false;
 
-const device = () => {
+const available = () => !!window.crypto?.subtle && location.protocol.startsWith('http');
+const RELAY = () => ((window.BAZINGA_CONFIG || {}).syncRelay || 'https://ntfy.sh').replace(/\/$/, '');
+const linked = () => !!link?.secret;
+const linkInfo = () => link;
+
+const deviceName = () => {
   const ua = navigator.userAgent;
-  const os = /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Mac/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : 'device';
-  const br = /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
+  const os = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) ? 'iPad' : /Android/.test(ua) ? 'Android' : /Mac/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : 'device';
+  const br = /EdgA?\//.test(ua) ? 'Edge' : /SamsungBrowser/.test(ua) ? 'Samsung Internet' : /OPR\//.test(ua) ? 'Opera' : /Firefox\/|FxiOS/.test(ua) ? 'Firefox' : /CriOS|Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
   return `${br} on ${os}`;
 };
+// A random id for this browser, so it can tell its own messages and "now playing" from other devices'
+const DEV = (() => { try { let d = localStorage.getItem('bz_dev'); if (!d) { d = Math.random().toString(36).slice(2, 12); localStorage.setItem('bz_dev', d); } return d; } catch { return 'x' + Math.random().toString(36).slice(2, 10); } })();
+// ---------- Your synced devices (names, paused, removed) ----------
+// Every device keeps a small list of all linked devices; it travels with the library like everything else.
+// Name/paused/removed changes carry a time stamp (newest wins); "last active" is the latest time seen.
+let devices = {}, devicesDirty = false;
+const saveDevices = () => kv.set('syncDevices', devices);
+function ensureMe() {
+  const me = devices[DEV];
+  if (!me || (me.removed && (me.ts || 0) <= (link?.since || 0))) { devices[DEV] = { name: deviceName(), autoName: deviceName(), auto: true, ts: Date.now(), lastSeen: Date.now() }; devicesDirty = true; saveDevices(); }
+}
+function mergeDevices(L = {}, R = {}) {
+  const out = { ...L };
+  for (const [id, r] of Object.entries(R || {})) {
+    const l = out[id];
+    if (!l) { out[id] = { ...r }; continue; }
+    const win = (r.ts || 0) > (l.ts || 0) ? r : l;
+    out[id] = { ...win, lastSeen: Math.max(l.lastSeen || 0, r.lastSeen || 0) };
+  }
+  return out;
+}
+const thisDevice = () => DEV;
+const isPaused = () => !!devices[DEV]?.paused;
+function listDevices() {
+  return Object.entries(devices).filter(([, d]) => !d.removed).map(([id, d]) => ({ id, ...d, me: id === DEV })).sort((a, b) => (b.me - a.me) || ((b.lastSeen || 0) - (a.lastSeen || 0)));
+}
+function editDevice(id, patch) {
+  if (!devices[id]) return;
+  devices[id] = { ...devices[id], ...patch, ts: Date.now() };
+  devicesDirty = true; saveDevices(); emit('devices');
+  if (link) { clearTimeout(devT); devT = setTimeout(() => syncNow(), 600); }
+}
+let devT = null;
+const renameDevice = (id, name) => editDevice(id, { name: String(name).trim().slice(0, 40) || deviceName(), auto: false });
+const autoNameDevice = id => editDevice(id, { name: id === DEV ? deviceName() : (devices[id]?.autoName || devices[id]?.name), auto: true });
+const pauseDevice = (id, on) => { editDevice(id, { paused: !!on }); if (id === DEV && !on && link) { link.lastTs = 0; link.seen = []; link.hash = ''; } };
+const removeDevice = id => editDevice(id, { removed: true, paused: false });
 function setStatus(status, error = '') { S.status = status; S.error = error; if (status === 'synced') S.lastSync = Date.now(); emit('sync', S); }
 
-// ---------- file format ----------
-async function pack(obj) {
-  const bytes = new TextEncoder().encode(JSON.stringify(obj));
-  if ('CompressionStream' in window) return new Blob([await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()], { type: 'application/gzip' });
-  return new Blob([bytes], { type: 'application/json' });
+// ---------- keys & links ----------
+const b64url = bytes => { let s = ''; for (const b of bytes) s += String.fromCharCode(b); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); };
+const hex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+const sha = s => crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+async function derive(secret) {
+  const id = hex(await sha('bazinga-sync-id:' + secret));
+  const key = await crypto.subtle.importKey('raw', await sha('bazinga-sync-key:' + secret), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  return { id, key };
 }
-async function unpack(blob) {
-  const head = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
-  const stream = head[0] === 0x1f && head[1] === 0x8b ? blob.stream().pipeThrough(new DecompressionStream('gzip')) : blob.stream();
-  return JSON.parse(await new Response(stream).text());
+const newSecret = () => b64url(crypto.getRandomValues(new Uint8Array(16)));
+const cleanSecret = s => String(s || '').trim().replace(/[^A-Za-z0-9_-]/g, '');
+const cleanCode = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+const appBase = () => location.origin + location.pathname;
+const linkURL = () => link ? `${appBase()}#/link/${link.secret}` : '';
+const codeURL = code => `${appBase()}#/c/${code}`;
+// "K7M2-Q9XA"
+const prettyCode = c => c.length === 8 ? c.slice(0, 4) + '-' + c.slice(4) : c;
+
+// ---------- file format: gzip → AES-GCM → base64 ----------
+function toB64(u8) { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); }
+function fromB64(b) { const s = atob(b), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }
+// BZL1: a small LZ77 compressor (greedy, 64 KB window, 4-byte hash) — used only when the browser has no gzip.
+const MAGIC = [0x42, 0x5a, 0x4c, 0x31];
+const isLz = u => u.length > 4 && u[0] === 0x42 && u[1] === 0x5a && u[2] === 0x4c && u[3] === 0x31;
+function lzCompress(src) {
+  const n = src.length, out = new Uint8Array(n + (n >> 3) + 64); let o = 0;
+  const put = b => { out[o++] = b; };
+  const varint = v => { while (v >= 128) { put((v & 127) | 128); v = Math.floor(v / 128); } put(v); };
+  for (const b of MAGIC) put(b); varint(n);
+  const HB = 16, table = new Int32Array(1 << HB).fill(-1);
+  const hash = i => (Math.imul(src[i] | src[i + 1] << 8 | src[i + 2] << 16 | src[i + 3] << 24, 2654435761) >>> (32 - HB));
+  let i = 0, lit = 0;
+  const flush = (end, mlen, dist) => { varint(end - lit); out.set(src.subarray(lit, end), o); o += end - lit; varint(mlen); if (mlen) varint(dist); };
+  while (i + 4 <= n) {
+    const h = hash(i), c = table[h]; table[h] = i;
+    if (c >= 0 && i - c < 65536 && src[c] === src[i] && src[c + 1] === src[i + 1] && src[c + 2] === src[i + 2] && src[c + 3] === src[i + 3]) {
+      let l = 4; while (i + l < n && src[c + l] === src[i + l] && l < 65535) l++;
+      flush(i, l, i - c);
+      for (let k = i + 1; k < i + l && k + 4 <= n; k += 2) table[hash(k)] = k;
+      i += l; lit = i;
+    } else i++;
+  }
+  flush(n, 0, 0);
+  return out.subarray(0, o);
 }
-const newFileName = rev => `${cloud.user().id}/lib-${rev}-${Math.random().toString(36).slice(2, 10)}.bz`;
+function lzDecompress(u) {
+  let p = 4;
+  const varint = () => { let v = 0, m = 1, b; do { b = u[p++]; v += (b & 127) * m; m *= 128; } while (b & 128); return v; };
+  const n = varint(), out = new Uint8Array(n); let o = 0;
+  while (o < n) {
+    const L = varint(); out.set(u.subarray(p, p + L), o); o += L; p += L;
+    if (o >= n) break;
+    const M = varint(); if (!M) continue; const d = varint();
+    for (let k = 0; k < M; k++, o++) out[o] = out[o - d];
+  }
+  return out;
+}
+// Always compressed: gzip where the browser has it (~5× smaller), otherwise BAZINGA!'s own LZ (~2.5× smaller).
+// Before, browsers without gzip (e.g. iPhones before iOS 16.4) sent the library uncompressed and hit the relay's size limit.
+async function gz(bytes) {
+  if ('CompressionStream' in window) { try { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()); } catch { } }
+  return lzCompress(bytes);
+}
+async function gunz(u8) {
+  if (u8[0] === 0x1f && u8[1] === 0x8b) {
+    if ('DecompressionStream' in window) return new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+    throw new Error('This browser can\'t open the synced library. Update it (or use Chrome / Safari 16.4+).');
+  }
+  return isLz(u8) ? lzDecompress(u8) : u8;
+}
+async function seal(obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, keys.key, await gz(new TextEncoder().encode(JSON.stringify(obj)))));
+  const out = new Uint8Array(13 + ct.length); out[0] = 1; out.set(iv, 1); out.set(ct, 13);
+  return out;
+}
+async function open(u, key = keys.key) {
+  if (u[0] !== 1) throw new Error('This library was saved by a newer BAZINGA! — refresh to update.');
+  const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.subarray(1, 13) }, key, u.subarray(13)));
+  return JSON.parse(new TextDecoder().decode(await gunz(plain)));
+}
+async function sealWith(key, obj) { const k0 = keys; keys = { key }; try { return await seal(obj); } finally { keys = k0; } }
+
+// ---------- the relay (ntfy.sh) ----------
+// Only "simple" requests (no custom headers), so browsers don't need a CORS pre-check.
+const topicOf = id => 'bz' + id.slice(0, 40);
+// Progress + cancel for syncs you start yourself (linking, "Sync now")
+let abortCtl = null;
+const sig = () => abortCtl?.signal;
+const step = (label, pct) => emit('sync-progress', { label, pct });
+function cancel() { abortCtl?.abort(); }
+const isAbort = e => e?.name === 'AbortError' || /abort/i.test(e?.message || '');
+async function relayList(topic, since = 'all') {
+  const r = await fetch(`${RELAY()}/${topic}/json?poll=1&since=${since}`, { cache: 'no-store', signal: sig() });
+  if (!r.ok) throw new Error(r.status === 429 ? 'Sync is busy — will try again shortly.' : `Sync relay error (${r.status})`);
+  return (await r.text()).split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } })
+    .filter(m => m && m.event === 'message').sort((a, b) => a.time - b.time);
+}
+async function relayPost(topic, body, params) {
+  const r = await fetch(`${RELAY()}/${topic}?${new URLSearchParams({ firebase: 'no', ...params })}`, { method: 'POST', body, signal: sig() });
+  if (!r.ok) { const e = new Error(r.status === 413 ? 'Your library is too big for the free sync relay.' : r.status === 429 ? 'Sync is busy — will try again shortly.' : `Sync relay error (${r.status})`); e.tooBig = r.status === 413; throw e; }
+  return r.json();
+}
+const postFile = (topic, bytes) => relayPost(topic, new Blob([bytes]), { filename: 'library.bz', title: deviceName() });
+// Big libraries: the (already compressed + encrypted) file is sent in 6 MB parts, so it never hits the
+// relay's 15 MB per-file limit and a slow connection only has to resend a small piece. Each part is named
+// library.<set>.<i>of<n>.bz; a device only uses a set once every part of it has arrived.
+let PART = 1536 * 1024, MIN_PART = 64 * 1024; // ntfy.sh's free tier accepts files up to 2 MB; parts shrink by themselves if it says "too big"
+const partOf = m => { const x = /^library\.(\w+)\.(\d+)of(\d+)\.bz$/.exec(m?.attachment?.name || ''); return x ? { set: x[1], i: +x[2], n: +x[3] } : null; };
+async function postLibrary(topic, bytes) {
+  for (;;) {
+    try {
+      if (bytes.length <= PART) return await postFile(topic, bytes);
+      const set = Math.random().toString(36).slice(2, 10), n = Math.ceil(bytes.length / PART);
+      let res = null;
+      for (let i = 0; i < n; i++) {
+        step(`Sending your library… part ${i + 1} of ${n}`, 92 + 7 * i / n);
+        res = await relayPost(topic, new Blob([bytes.subarray(i * PART, (i + 1) * PART)]), { filename: `library.${set}.${i + 1}of${n}.bz`, title: deviceName() });
+        if (res?.id) mine.add(res.id);
+      }
+      return res;
+    } catch (e) {
+      // "too big": send smaller pieces (down to 256 KB). Still too big then means the relay's storage for
+      // this connection is full for now — it empties itself within 3 hours, so just try again later.
+      if (!e.tooBig) throw e;
+      if (PART > MIN_PART) { PART = Math.max(MIN_PART, Math.floor(Math.min(PART, bytes.length) / 2)); continue; }
+      const err = new Error('The free sync relay is full for the moment. Your devices will catch up automatically within a few hours.'); err.later = true; throw err;
+    }
+  }
+}
+// The newest complete library on the relay: a single file, or every part of a split one (downloaded side by side)
+async function fetchLibrary(topic, latest) {
+  const pt = partOf(latest);
+  if (!pt) return fetchFile(latest);
+  const all = (await relayList(topic, 'all')).filter(liveFile);
+  const sets = new Map();
+  for (const m of all) { const q = partOf(m); if (!q) continue; const g = sets.get(q.set) || { n: q.n, parts: new Map(), time: 0 }; g.parts.set(q.i, m); g.time = Math.max(g.time, m.time); sets.set(q.set, g); }
+  const done = [...sets.values()].filter(g => g.parts.size === g.n).sort((a, b) => b.time - a.time)[0];
+  if (!done || done.time < latest.time - 120) return null; // the newest set is still uploading: try again shortly
+  let got = 0;
+  const bufs = await Promise.all([...Array(done.n).keys()].map(async k => {
+    const r = await fetch(done.parts.get(k + 1).attachment.url, { cache: 'no-store', signal: sig() });
+    if (!r.ok) throw new Error('Couldn\'t download the synced library — will try again.');
+    const b = new Uint8Array(await r.arrayBuffer()); got++;
+    step(`Downloading your music… part ${got} of ${done.n}`, 15 + 55 * got / done.n);
+    return b;
+  }));
+  const out = new Uint8Array(bufs.reduce((a, b) => a + b.length, 0)); let o = 0; for (const b of bufs) { out.set(b, o); o += b.length; }
+  return out;
+}
+const postNote = (topic, text) => relayPost(topic, text, {});
+const liveFile = m => m.attachment?.url && (!m.attachment.expires || m.attachment.expires * 1000 > Date.now() + 30e3);
+async function fetchFile(m) {
+  const r = await fetch(m.attachment.url, { cache: 'no-store', signal: sig() });
+  if (!r.ok) throw new Error('Couldn\'t download the synced library — will try again.');
+  const total = +r.headers.get('content-length') || m.attachment.size || 0;
+  if (!r.body || !total) return new Uint8Array(await r.arrayBuffer());
+  const reader = r.body.getReader(), chunks = []; let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read(); if (done) break;
+    chunks.push(value); got += value.length;
+    step(`Downloading your music… ${Math.round(got / 1024)} KB`, 15 + 55 * Math.min(1, got / total));
+  }
+  const out = new Uint8Array(got); let o = 0; for (const c of chunks) { out.set(c, o); o += c.length; }
+  return out;
+}
 
 function hash(snap) {
-  const s = JSON.stringify([snap.tracks, snap.albums, snap.playlists, snap.tombstones, snap.ytcache?.length, snap.settings]);
+  const s = JSON.stringify([snap.tracks, snap.albums, snap.playlists, snap.tombstones, snap.ytcache?.length, snap.profile, snap.settings || null, snap.kvx || null]);
   let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
   return (h >>> 0).toString(36) + ':' + s.length;
 }
@@ -2763,12 +4080,69 @@ async function localSnap() {
   const snap = await backup.snapshot();
   snap.tombstones = store.tombstones();
   snap.tracks = snap.tracks.map(t => { const x = { ...t }; delete x.hadLocalFile; delete x.localFileId; return x; }).sort((a, b) => a.id < b.id ? -1 : 1);
+  // YouTube matches travel as ids only (titles are just for display and get filled in again when needed)
+  snap.ytcache = (snap.ytcache || []).filter(([, v]) => v && (v.video || v.audio)).map(([k, v]) => [k, Object.fromEntries(Object.entries({ video: v.video, audio: v.audio, manual: v.manual, fromSearch: v.fromSearch, guess: v.guess, mv: v.mv }).filter(([, x]) => x))]);
   snap.albums.sort((a, b) => a.id < b.id ? -1 : 1); snap.playlists.sort((a, b) => a.id < b.id ? -1 : 1);
-  delete snap.player; delete snap.profile; delete snap.createdAt;
-  // never upload private keys/tokens; they stay on the device they were typed into
-  if (snap.settings) { snap.settings = { ...snap.settings }; for (const k of ['ytKey', 'geniusToken', 'googleClientId', 'customInstance']) delete snap.settings[k]; }
+  const p = snap.profile;
+  snap.profile = p ? { username: p.username || '', picture: p.picture || '', updatedAt: p.updatedAt || 0 } : null;
+  delete snap.player; delete snap.createdAt;
+  // Settings (keys, tokens, servers, theme, playback…) travel too — encrypted on the device like everything else.
+  // Every setting carries the time it was last changed by you; values nobody ever set get stamp 0/1 so they
+  // can never overwrite a real choice from another device.
+  const st = snap.settings || {};
+  const vals = { ...st }; delete vals._ts;
+  const ts = {};
+  for (const k of Object.keys(vals)) ts[k] = st._ts?.[k] || (has(vals[k]) ? 1 : 0);
+  snap.settings = { values: vals, ts };
+  // Other things worth having everywhere: Spotify / YouTube connections, YouTube playlist links, your taste picks…
+  const stamps = await kv.stamps(), kvx = {};
+  for (const k of SYNC_KV) {
+    const v = await kv.get(k), st2 = stamps[k];
+    if (st2?.del) kvx[k] = { del: true, ts: st2.ts };
+    else if (v !== null && v !== undefined) kvx[k] = { v, ts: st2?.ts || 1 };
+  }
+  snap.kvx = kvx;
+  snap.devices = devices;
   return snap;
 }
+// Settings: per setting, the newer change wins. A setting one side doesn't have is simply added.
+// Nothing is ever removed just because the other device doesn't know about it.
+function mergeSettings(L, R) {
+  if (!R) return L || null;
+  if (!L) return R;
+  const values = { ...L.values }, ts = { ...L.ts };
+  for (const [k, v] of Object.entries(R.values || {})) {
+    const rt = R.ts?.[k] || 0, lt = ts[k] || 0;
+    if (!(k in values) || rt > lt) { values[k] = v; ts[k] = rt; }
+  }
+  return { values, ts };
+}
+// Synced items: the newer copy wins; a removal only wins if you removed it after the other copy was saved
+function mergeKv(L = {}, R = {}) {
+  const out = { ...L };
+  for (const [k, r] of Object.entries(R)) { const l = out[k]; if (!l || (r.ts || 0) > (l.ts || 0)) out[k] = r; }
+  return out;
+}
+
+// ---------- deltas: only what changed since the last send ----------
+function changesSince(snap, t) {
+  const after = x => x > t;
+  const d = {
+    t: 'delta', dev: DEV,
+    tracks: snap.tracks.filter(x => after(Math.max(x.updatedAt || 0, x.likeTs || 0))),
+    playlists: snap.playlists.filter(x => after(x.updatedAt || x.createdAt || 0)),
+    albums: snap.albums.filter(x => after(x.updatedAt || x.savedAt || 0)),
+    tombstones: Object.fromEntries(['t', 'p', 'a'].map(k => [k, Object.fromEntries(Object.entries(snap.tombstones?.[k] || {}).filter(([, ts]) => after(ts)))])),
+    profile: snap.profile && after(snap.profile.updatedAt || 0) ? snap.profile : null,
+    settings: (() => { const st = snap.settings; if (!st) return null; const keys = Object.keys(st.ts).filter(k => after(st.ts[k])); return keys.length ? { values: Object.fromEntries(keys.map(k => [k, st.values[k]])), ts: Object.fromEntries(keys.map(k => [k, st.ts[k]])) } : null; })(),
+    kvx: Object.fromEntries(Object.entries(snap.kvx || {}).filter(([, r]) => after(r.ts || 0))),
+    ytcache: []
+  };
+  const empty = !d.tracks.length && !d.playlists.length && !d.albums.length && !['t', 'p', 'a'].some(k => Object.keys(d.tombstones[k]).length) && !d.profile && !d.settings && !Object.keys(d.kvx).length;
+  return empty ? null : d;
+}
+// The newer of two "now playing" states
+const newerNow = (a, b) => !a ? b : !b ? a : ((b.at || 0) > (a.at || 0) ? b : a);
 
 // ---------- merge ----------
 const has = v => v !== undefined && v !== null && v !== '';
@@ -2801,14 +4175,16 @@ function merge(L, R) {
   const albums = unite(L.albums, R.albums, 'a', newerOf(x => x.updatedAt || x.savedAt || 0), x => x.updatedAt || x.savedAt || 0);
   const yc = new Map(R.ytcache || []);
   for (const [k, v] of L.ytcache || []) { const r = yc.get(k); if (!r || v?.manual || !r.manual) yc.set(k, v); }
-  // keep songs that playlists/albums still point at
   const ids = new Set(tracks.map(t => t.id));
   for (const p of playlists) p.trackIds = (p.trackIds || []).filter(i => ids.has(i));
   for (const a of albums) a.trackIds = (a.trackIds || []).filter(i => ids.has(i));
+  const lp = L.profile, rp = R.profile;
+  const profile = lp && rp ? ((rp.updatedAt || 0) > (lp.updatedAt || 0) ? rp : lp) : (lp || rp || null);
   return {
-    app: 'BAZINGA', version: 1, tracks, playlists, albums, tombstones: tomb,
+    app: 'BAZINGA', version: 1, tracks, playlists, albums, tombstones: tomb, profile,
+    settings: mergeSettings(L.settings, R.settings), kvx: mergeKv(L.kvx, R.kvx),
     ytcache: [...yc.entries()].sort((p, q) => p[0] < q[0] ? -1 : 1),
-    settings: { ...(R.settings || {}), ...(L.settings || {}) } // this device's own settings win
+    devices: mergeDevices(L.devices, R.devices)
   };
 }
 
@@ -2818,123 +4194,336 @@ async function applyLocal(m) {
   await db.putMany('tracks', m.tracks.map(t => { const c = cur.get(t.id); return c?.localFileId ? { ...t, localFileId: c.localFileId } : t; }));
   await db.clear('albums'); await db.putMany('albums', m.albums);
   await db.clear('playlists'); await db.putMany('playlists', m.playlists);
-  for (const [k, v] of m.ytcache || []) await db.put('ytcache', v, k);
+  // YouTube matches: only write what actually changed, and keep this device's extra details (titles)
+  const ycKeys = await db.keys('ytcache'), ycVals = await db.all('ytcache'), ycNow = new Map(ycKeys.map((k, i) => [k, ycVals[i]]));
+  for (const [k, v] of m.ytcache || []) {
+    const c = ycNow.get(k);
+    if (c && c.video === v.video && c.audio === v.audio && !!c.manual === !!v.manual) continue;
+    await db.put('ytcache', c && c.video === v.video && c.audio === v.audio ? { ...c, ...v } : v, k);
+  }
   await store.setTombstones(m.tombstones);
+  if (m.profile) {
+    const local = await kv.get('profile');
+    if (local && (m.profile.updatedAt || 0) > (local.updatedAt || 0)) {
+      Object.assign(local, { username: m.profile.username || local.username, picture: m.profile.picture ?? local.picture, updatedAt: m.profile.updatedAt });
+      await kv.set('profile', local); emit('profile-changed', local);
+    }
+  }
+  // Settings: only write if something actually changed
+  if (m.settings) {
+    const cur = (await kv.get('settings')) || {};
+    const curTs = cur._ts || {};
+    let changed = false; const next = { ...cur, _ts: { ...curTs } };
+    for (const [k, v] of Object.entries(m.settings.values)) {
+      if (JSON.stringify(cur[k]) !== JSON.stringify(v)) { next[k] = v; changed = true; }
+      if ((m.settings.ts[k] || 0) > (curTs[k] || 0)) { next._ts[k] = m.settings.ts[k]; changed = true; }
+    }
+    if (changed) { await kv.set('settings', next); emit('settings-synced', next); }
+  }
+  if (m.kvx) {
+    const stamps = await kv.stamps();
+    for (const [k, rec] of Object.entries(m.kvx)) {
+      if (!SYNC_KV.includes(k)) continue;
+      const mine = stamps[k], have = await kv.get(k);
+      // the merge already picked the winner; only write it if this device doesn't have exactly that yet
+      const same = rec.del ? (mine?.del && mine.ts === rec.ts && have === null) : (have !== null && (mine?.ts || 1) === rec.ts);
+      if (!same) await kv.putSynced(k, rec);
+    }
+    emit('kv-synced');
+  }
   await store.load();
   emit('library'); emit('synced-in');
 }
 
-// ---------- profile (username + picture) ----------
-async function syncProfile(prof) {
-  const local = await kv.get('profile');
-  if (!local) return;
-  const remoteTs = prof?.updated_at ? Date.parse(prof.updated_at) : 0;
-  if (prof && remoteTs > (local.updatedAt || 0) && (prof.username || prof.avatar)) {
-    local.username = prof.username || local.username;
-    local.picture = prof.avatar ?? local.picture;
-    local.updatedAt = remoteTs;
-    await kv.set('profile', local); emit('profile-changed', local);
-  } else if (!prof || (local.updatedAt || 0) > remoteTs || !prof.username) {
-    await cloud.saveProfile({ username: local.username, avatar: local.picture || null, terms_version: local.termsAccepted || null });
-  }
-}
-async function pushProfile() { if (cloud.signedIn()) { try { const l = await kv.get('profile'); await cloud.saveProfile({ username: l.username, avatar: l.picture || null }); } catch { } } }
-
 // ---------- the sync itself ----------
-function syncNow() {
-  if (!cloud.signedIn() || !navigator.onLine) { if (cloud.signedIn()) setStatus('offline'); return Promise.resolve(); }
-  if (running) { again = true; return running; }
+async function saveLink() { if (link) await kv.set('syncLink', link); else await kv.del('syncLink'); }
+async function syncNow({ interactive = false } = {}) {
+  if (!link || !available()) return;
+  if (!navigator.onLine) { setStatus('offline'); return; }
+  if (running) { if (!interactive) { again = true; return running; } await running.catch(() => { }); }
+  if (interactive) abortCtl = new AbortController();
   running = (async () => {
     setStatus('syncing');
     try {
-      do { again = false; await once(); } while (again);
-      setStatus('synced');
+      do { again = false; await once(); } while (again && link);
+      if (link && !isPaused()) { setStatus('synced'); step('Done', 100); }
     } catch (e) {
+      if (isAbort(e)) { setStatus(link?.lastId ? 'synced' : 'off'); S.cancelled = true; return; }
       console.warn('sync failed', e);
       setStatus('error', /Failed to fetch|NetworkError|Load failed/.test(e.message) ? 'Couldn\'t reach the sync server.' : e.message);
-    } finally { running = null; }
+      if (e.later) setTimeout(() => link && syncNow(), 30 * 60e3);
+    } finally { running = null; if (interactive) abortCtl = null; }
   })();
+  S.cancelled = false;
   return running;
 }
+let playerWanted = false, lastPlayerPost = 0;
+const mine = new Set(); // ids of messages this device posted (no need to read them back)
+async function post(topic, bytesOrNote) {
+  const res = bytesOrNote; if (res?.id) { mine.add(res.id); if (mine.size > 200) mine.delete(mine.values().next().value); }
+  return res;
+}
 async function once() {
-  const uid = cloud.user().id;
-  st = st || (await kv.get('sync:' + uid)) || { rev: 0, hash: '' };
-  for (let attempt = 0; attempt < 4; attempt++) {
-    let prof = await cloud.getProfile();
-    if (!prof) prof = await cloud.saveProfile({});
-    if (attempt === 0) await syncProfile(prof);
-    const remoteRev = prof.library_rev || 0;
-    let local = await localSnap(), base = local, remoteHash = st.hash;
-    if (remoteRev > st.rev) {
-      let remote = null;
-      if (prof.library_file) {
-        try { remote = await unpack(await cloud.downloadFile(BUCKET, prof.library_file)); } catch (e) { if (e.status !== 400 && e.status !== 404) throw e; }
-      }
-      if (remote) {
-        base = merge(local, remote);
-        remoteHash = hash(remote);
-        if (hash(base) !== hash(local)) await applyLocal(base);
-      }
-      st.rev = remoteRev; st.hash = remoteHash; await kv.set('sync:' + uid, st);
-    }
-    S.rev = st.rev;
-    const h = hash(base);
-    if (h === st.hash && remoteRev === st.rev) return; // nothing new to upload
-    // Upload under a brand-new file name, then claim the next revision for it.
-    // The claim only succeeds if no other device saved in between, so nothing is ever overwritten.
-    const next = remoteRev + 1, file = newFileName(next);
-    await cloud.uploadFile(BUCKET, file, await pack(base));
-    const got = await cloud.rpc('bump_library_rev', { expected: remoteRev, device: device(), file });
-    if (got === null || got === undefined || got === '' || (Array.isArray(got) && !got.length)) {
-      cloud.deleteFiles(BUCKET, [file]).catch(() => { }); // someone else saved first: drop ours, merge theirs, retry
-      continue;
-    }
-    st.rev = next; st.hash = h; S.rev = next;
-    await kv.set('sync:' + uid, st);
-    if (prof.library_file) cloud.deleteFiles(BUCKET, [prof.library_file]).catch(() => { });
-    return;
+  keys = keys || await derive(link.secret);
+  const topic = topicOf(keys.id);
+  const startedAt = Date.now();
+  step('Checking for changes…', 6);
+  const msgs = (await relayList(topic, link.lastTs ? Math.max(0, link.lastTs - 5) : 'all'))
+    .filter(m => m.id !== link.lastId && !mine.has(m.id) && (!link.seen || !link.seen.includes(m.id)));
+  // Notes: "turn off sync everywhere", and small changes sent as text
+  const deltas = [];
+  for (const m of msgs) {
+    if (m.attachment) { if (m.attachment.name === 'delta.bz' && liveFile(m)) deltas.push({ m }); continue; }
+    if (!m.message || m.time * 1000 <= (link.since || 0) - 60e3) continue;
+    try {
+      const note = await open(fromB64(m.message));
+      if (note?.t === 'off' && m.time * 1000 > (link.since || 0)) { await leave(); emit('sync-removed'); return; }
+      if (note?.t === 'delta' && note.dev !== DEV) deltas.push({ m, data: note });
+    } catch { }
   }
-  throw new Error('Another device keeps saving — will try again shortly.');
+  const latest = [...msgs].reverse().find(m => liveFile(m) && m.attachment.name !== 'delta.bz');
+  ensureMe();
+  const paused = isPaused();
+  const local = await localSnap();
+  // what changed here since the last send (captured before anything from other devices is merged in)
+  const pending = link.deltaFrom ? changesSince(local, link.deltaFrom) : null;
+  let base = local, replaced = false, remoteNow = null;
+  if (latest) {
+    step('Downloading your music…', 15);
+    const bytes = await fetchLibrary(topic, latest);
+    if (!bytes) { setTimeout(() => link && syncNow(), 20e3); return; } // another device is still sending its parts: check again in 20 s
+    const remote = await open(bytes);
+    if (sig()?.aborted) throw new DOMException('cancelled', 'AbortError');
+    step('Merging with this device…', 75);
+    // Joining with "use only the synced library": swap it in now that it has fully arrived
+    // (a cancelled download leaves this device untouched; settings are never wiped, only merged)
+    if (link.replace) { replaced = true; local.tracks = []; local.albums = []; local.playlists = []; local.tombstones = { t: {}, p: {}, a: {} }; if (local.profile) local.profile.updatedAt = 0; delete link.replace; }
+    base = merge(local, remote);
+    if (remote.now?.dev !== DEV) remoteNow = newerNow(remoteNow, remote.now);
+    link.lastId = latest.id; link.pubTs = Math.max(link.pubTs || 0, latest.time);
+  }
+  // small changes from other devices, oldest first
+  for (const d of deltas.sort((a, b) => a.m.time - b.m.time)) {
+    try {
+      const data = d.data || await open(await fetchFile(d.m));
+      if (data.dev === DEV) continue;
+      base = merge(base, data);
+      remoteNow = newerNow(remoteNow, data.now);
+    } catch (e) { if (isAbort(e)) throw e; }
+  }
+  // the device list from the other devices (kept even while paused, so a pause/remove from elsewhere arrives)
+  const before = JSON.stringify(devices);
+  devices = mergeDevices(devices, base.devices);
+  if (JSON.stringify(devices) !== before) { await saveDevices(); emit('devices'); }
+  const me = devices[DEV];
+  if (me?.removed && (me.ts || 0) > (link.since || 0)) { await leave(); emit('sync-removed', { byDevice: true }); return; }
+  if (isPaused()) {
+    // paused: nothing is merged into this device and nothing is sent — except its own device-list changes
+    if (devicesDirty) { const res = await post(topic, await postNote(topic, toB64(await seal({ t: 'delta', dev: DEV, tracks: [], playlists: [], albums: [], tombstones: { t: {}, p: {}, a: {} }, ytcache: [], devices: { [DEV]: { ...devices[DEV], lastSeen: Date.now() } } })))); devicesDirty = false; if (res?.time) link.lastTs = Math.max(link.lastTs || 0, res.time); }
+    await saveLink(); setStatus('paused'); return; // (messages stay "unread", so everything is picked up on resume)
+  }
+  if (paused && !isPaused()) { link.lastTs = 0; link.seen = []; link.hash = ''; again = true; } // just resumed (from another device): catch up fully
+  if (replaced || hash(base) !== hash(local)) { step('Saving to this device…', 85); await applyLocal(base); }
+  // continue where you left off on another device (only if nothing is playing here)
+  if (remoteNow && remoteNow.dev !== DEV && (remoteNow.at || 0) > player.lastActive() && player.adopt(remoteNow)) emit('player-adopted', remoteNow);
+  if (msgs.length) { link.seen = msgs.slice(-30).map(m => m.id); link.lastTs = Math.max(link.lastTs || 0, msgs[msgs.length - 1].time); }
+  link.deltaFrom = startedAt;
+  await saveLink();
+  // ---- send ----
+  const now = Date.now() / 1000;
+  const stale = !link.pubTs || now - link.pubTs > 140 * 60 || !link.hash; // keep a full copy on the relay (copies last ~3 h)
+  const withNow = playerWanted && player.syncState().queue.length ? { ...player.syncState(), dev: DEV, device: deviceName() } : null;
+  if (stale) {
+    step('Sending your library to your other devices…', 92);
+    devices[DEV] = { ...devices[DEV], lastSeen: Date.now() };
+    const full = { ...base, devices, now: { ...player.syncState(), dev: DEV, device: deviceName() } };
+    const res = await post(topic, await postLibrary(topic, await seal(full)));
+    link.hash = hash(base); link.lastId = res.id; link.lastTs = res.time; link.pubTs = res.time;
+    playerWanted = false; lastPlayerPost = Date.now(); devicesDirty = false;
+  } else if (pending || withNow || devicesDirty) {
+    step('Sending your changes…', 94);
+    const d = pending || { t: 'delta', dev: DEV, tracks: [], playlists: [], albums: [], tombstones: { t: {}, p: {}, a: {} }, ytcache: [] };
+    if (withNow) d.now = withNow;
+    // device list: what changed, plus this device's "last active"
+    devices[DEV] = { ...devices[DEV], lastSeen: Date.now() };
+    d.devices = Object.fromEntries(Object.entries(devices).filter(([id, x]) => id === DEV || (x.ts || 0) > (link.deltaFrom || 0) - 60e3 || devicesDirty));
+    devicesDirty = false;
+    const sealed = await seal(d), b64 = toB64(sealed);
+    // small enough for a plain message (no file storage used on the relay), otherwise a small file
+    const res = await post(topic, b64.length <= 3900 ? await postNote(topic, b64) : await relayPost(topic, new Blob([sealed]), { filename: 'delta.bz', title: deviceName() }));
+    if (res?.time) link.lastTs = Math.max(link.lastTs || 0, res.time);
+    if (withNow) { playerWanted = false; lastPlayerPost = Date.now(); }
+  }
+  await saveLink();
+}
+// "What's playing" changed: send it to the other devices (right away when you pause or leave the app;
+// at most every 3 minutes for song changes — the free relay allows ~250 messages a day)
+let playerT = null;
+function notePlayer(kind) {
+  if (!link) return;
+  playerWanted = true;
+  clearTimeout(playerT);
+  const wait = kind === 'track' ? Math.max(4000, lastPlayerPost + 180e3 - Date.now()) : 1500;
+  playerT = setTimeout(() => link && syncNow(), wait);
 }
 
-// When this device's library belonged to someone else (or to nobody), decide what to do with it
-async function ownerOf() { return kv.get('syncOwner'); }
-async function claim(mode) { // 'merge' | 'replace'
-  const uid = cloud.user().id;
-  if (mode === 'replace') {
-    for (const s of ['tracks', 'albums', 'playlists']) await db.clear(s);
-    await store.setTombstones({ t: {}, p: {}, a: {} });
-    await store.load(); emit('library');
-  }
-  await kv.set('syncOwner', uid);
-  st = { rev: 0, hash: '' }; await kv.set('sync:' + uid, st);
+// ---------- live updates: hear about other devices' changes within seconds ----------
+let es = null;
+function listen() {
+  try { es?.close(); } catch { }
+  es = null;
+  if (!link || !window.EventSource) return;
+  (keys ? Promise.resolve(keys) : derive(link.secret)).then(k => {
+    keys = keys || k;
+    if (!link) return;
+    es = new EventSource(`${RELAY()}/${topicOf(keys.id)}/sse`);
+    let t = null;
+    es.onmessage = e => {
+      let m = null; try { m = JSON.parse(e.data); } catch { }
+      if (!m || m.event !== 'message' || mine.has(m.id)) return;
+      clearTimeout(t); t = setTimeout(() => link && syncNow(), 800);
+    };
+  }).catch(() => { });
 }
 
+// ---------- Short share links & QR codes ----------
+// A share that's too long for an easy QR code (or when you pick "Short link") is put on the relay ENCRYPTED
+// with a random key that exists only in the link itself (…#/r/<id>.<key>), so the relay can't read it.
+// ntfy.sh keeps a small one (a plain message) for 12 hours and a bigger one (a file) for 3 hours.
+const unb64url = s => fromB64(String(s).replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((String(s).length + 3) % 4));
+const shareRelayOK = () => !!window.crypto?.subtle && location.protocol.startsWith('http');
+async function postShare(text) {
+  if (!shareRelayOK()) throw new Error('Short links need the online (GitHub Pages) version of BAZINGA!.');
+  const id = b64url(crypto.getRandomValues(new Uint8Array(9))), raw = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  const sealed = await sealWith(key, { v: 1, s: text, at: Date.now() });
+  const b64 = toB64(sealed), url = `${RELAY()}/bzs${id}`;
+  const post = async (body, q = {}) => {
+    const r = await fetch(`${url}?${new URLSearchParams({ firebase: 'no', ...q })}`, { method: 'POST', body });
+    if (!r.ok) throw new Error(r.status === 429 ? 'The free relay is busy — try again in a minute.' : `Couldn't make the link (${r.status})`);
+  };
+  // Plain messages are kept 12 hours (files only 3): a big playlist goes as several messages in a row
+  const CH = 3800, n = Math.ceil(b64.length / CH);
+  if (n <= 1) await post(b64);
+  else if (n <= 40) for (let i = 0; i < n; i++) await post(`BZC${i}/${n}|` + b64.slice(i * CH, (i + 1) * CH));
+  else { await post(new Blob([sealed]), { filename: 'share.bz' }); return { ref: id + '.' + b64url(raw), hours: 3 }; }
+  return { ref: id + '.' + b64url(raw), hours: 12 };
+}
+async function fetchShare(ref) {
+  const [id, k] = String(ref || '').split('.');
+  if (!/^[\w-]{8,}$/.test(id || '') || !/^[\w-]{16,}$/.test(k || '')) throw new Error('That link isn\'t complete — copy the whole link and try again.');
+  const key = await crypto.subtle.importKey('raw', unb64url(k), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  const r = await fetch(`${RELAY()}/bzs${id}/json?poll=1&since=all`, { cache: 'no-store' });
+  if (!r.ok) throw new Error(r.status === 429 ? 'The free relay is busy — try again in a minute.' : `Couldn't open the link (${r.status})`);
+  const msgs = (await r.text()).split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(m => m?.event === 'message').reverse();
+  // a big playlist arrives in several pieces ("BZC<i>/<n>|…"): put them back together
+  const parts = {}; let total = 0;
+  for (const m of msgs) { const k = /^BZC(\d+)\/(\d+)\|/.exec(m.message || ''); if (k) { total = +k[2]; if (!(k[1] in parts)) parts[k[1]] = m.message.slice(k[0].length); } }
+  if (total && Object.keys(parts).length === total) {
+    try { const d = await open(fromB64(Array.from({ length: total }, (_, i) => parts[i]).join('')), key); if (d?.s) return d.s; } catch { }
+  }
+  for (const m of msgs) {
+    if ((m.message || '').startsWith('BZC')) continue;
+    try {
+      const bytes = m.attachment?.url ? new Uint8Array(await (await fetch(m.attachment.url, { cache: 'no-store' })).arrayBuffer()) : fromB64(m.message);
+      const d = await open(bytes, key);
+      if (d?.s) return d.s;
+    } catch { }
+  }
+  const e = new Error('This short link or QR code has expired (they work for a few hours). Ask for the link again.'); e.expired = true; throw e;
+}
+
+// ---------- start / join / leave ----------
+// Turn sync on for the first time on this device (makes a new sync key and posts the library)
+async function create() {
+  if (!available()) throw new Error('Device sync needs the online (GitHub Pages) version of BAZINGA!.');
+  link = { secret: newSecret(), since: Date.now() }; keys = null;
+  await saveLink();
+  await syncNow({ interactive: true });
+  if (S.cancelled) { link = null; keys = null; await saveLink(); setStatus('off'); const e = new Error('Cancelled'); e.cancelled = true; throw e; }
+  if (S.status === 'error') { const err = S.error; link = null; keys = null; await saveLink(); setStatus('off'); throw new Error(err); }
+  start();
+  return link;
+}
+// Is there a recent library posted under this key? (shown before joining)
+async function peek(secret) {
+  const k = await derive(secret);
+  const m = [...await relayList(topicOf(k.id))].reverse().find(liveFile);
+  return m ? { device: m.title || '', updatedAt: m.time * 1000 } : null;
+}
+// Join an existing sync key. mode: 'merge' (combine with what's here) | 'replace' (use only the linked library)
+async function join(secret, mode = 'merge') {
+  secret = cleanSecret(secret);
+  if (secret.length < 16) throw new Error('That sync link isn\'t complete — copy the whole link and try again.');
+  abortCtl = new AbortController();
+  step('Looking for your library…', 3);
+  const found = await peek(secret).catch(e => { if (isAbort(e)) throw e; return null; });
+  link = { secret, since: Date.now(), replace: mode === 'replace' && !!found }; keys = null;
+  await saveLink();
+  await syncNow({ interactive: true });
+  if (S.cancelled) { await leave(); const e = new Error('Cancelled'); e.cancelled = true; throw e; }
+  start();
+  return found;
+}
+// Short codes: an 8-character code that hands this device's sync key to another device (15 minutes)
+const CODE_ABC = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+async function codeKeys(code) {
+  const topic = 'bzc' + hex(await sha('bazinga-code-id:' + code)).slice(0, 40);
+  const key = await crypto.subtle.importKey('raw', await sha('bazinga-code-key:' + code), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  return { topic, key };
+}
+async function makeCode() {
+  if (!link) await create();
+  const r = crypto.getRandomValues(new Uint8Array(8));
+  const code = [...r].map(b => CODE_ABC[b % 32]).join('');
+  const k = await codeKeys(code);
+  await postNote(k.topic, toB64(await sealWith(k.key, { s: link.secret, exp: Date.now() + 15 * 60e3 })));
+  return code;
+}
+async function redeemCode(code) {
+  const c = cleanCode(code);
+  if (c.length !== 8) throw new Error('Codes have 8 letters and numbers, like K7M2-Q9XA.');
+  const k = await codeKeys(c);
+  const msgs = await relayList(k.topic, '20m');
+  for (const m of msgs.reverse()) {
+    try { const d = await open(fromB64(m.message), k.key); if (d?.s && d.exp > Date.now()) return d.s; } catch { }
+  }
+  throw new Error('That code didn\'t work — check it, or make a new one on your other device (codes last 15 minutes).');
+}
+// Stop syncing on this device (its music stays here)
+async function leave() { link = null; keys = null; try { es?.close(); } catch { } es = null; devices = {}; await kv.del('syncDevices'); await saveLink(); setStatus('off'); emit('devices'); }
+// Tell every linked device to stop syncing (each keeps its music)
+async function removeEverywhere() {
+  if (!link) return;
+  keys = keys || await derive(link.secret);
+  await postNote(topicOf(keys.id), toB64(await seal({ t: 'off', at: Date.now() })));
+  await leave();
+}
+
+// A change was made here: send it within a few seconds (several quick changes go out together)
 let lastPush = 0;
 const schedule = debounce(() => {
-  const wait = Math.max(0, lastPush + 30e3 - Date.now());
+  const wait = Math.max(0, lastPush + 8e3 - Date.now());
   setTimeout(() => { lastPush = Date.now(); syncNow(); }, wait);
-}, 6000);
+}, 2500);
+async function restore() { link = await kv.get('syncLink'); devices = (await kv.get('syncDevices')) || {}; if (link?.secret) start(); else setStatus('off'); }
 function start() {
-  if (!cloud.signedIn()) { setStatus('off'); return; }
-  st = null;
+  if (!link) { setStatus('off'); return; }
   syncNow();
+  listen();
   if (started) return; started = true;
-  on('dirty', why => { if (cloud.signedIn() && why !== 'synced') schedule(); });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && cloud.signedIn() && Date.now() - S.lastSync > 20e3) syncNow(); });
-  window.addEventListener('online', () => cloud.signedIn() && syncNow());
-  timer = setInterval(() => { if (document.visibilityState === 'visible' && cloud.signedIn()) syncNow(); }, 120e3);
-}
-function stop() { st = null; setStatus('off'); }
-
-// Delete everything this user has in the cloud
-async function deleteCloudData() {
-  const uid = cloud.user().id;
-  try { const files = await cloud.listFiles(BUCKET, uid + '/'); await cloud.deleteFiles(BUCKET, files.map(f => `${uid}/${f.name}`)); } catch { }
-  await cloud.rpc('delete_my_account');
+  on('dirty', why => { if (link && why !== 'synced' && why !== 'enrich') schedule(); }); // (genres/covers found in the background are found again on each device; no need to re-send the library for them)
+  onSyncedKvChange(() => { if (link) schedule(); });
+  document.addEventListener('visibilitychange', () => {
+    if (!link) return;
+    if (document.visibilityState === 'visible') { if (Date.now() - S.lastSync > 5e3) syncNow(); if (!es || es.readyState === 2) listen(); }
+    if (document.visibilityState === 'hidden') { playerWanted = true; syncNow(); } // save (and hand over what's playing) before the app is closed
+  });
+  window.addEventListener('online', () => { if (link) { syncNow(); listen(); } });
+  setInterval(() => { if (document.visibilityState === 'visible' && link) syncNow(); }, 90e3);
 }
 
-return { state, merge, pushProfile, syncNow, ownerOf, claim, start, stop, deleteCloudData };
+return { state, available, linked, linkInfo, deviceName, mergeDevices, thisDevice, isPaused, listDevices, renameDevice, autoNameDevice, pauseDevice, removeDevice, cleanSecret, cleanCode, linkURL, codeURL, prettyCode, cancel, mergeSettings, merge, syncNow, notePlayer, shareRelayOK, postShare, fetchShare, create, peek, join, makeCode, redeemCode, leave, removeEverywhere, restore, start };
 })();
 // ---------- voice.js ----------
 const __m_voice = (() => {
@@ -2948,13 +4537,15 @@ const store = __m_store;
 const meta = __m_meta;
 const player = __m_player;
 const { P } = __m_player;
-const { $, esc, norm, mainArtist, displayTitle, emit } = __m_util;
+const { $, esc, norm, mainArtist, displayTitle, emit, trackKey, sleep } = __m_util;
 
 const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
 // Brave ships the speech API but can't reach Google's speech service, so it gets the text box instead
 const canListen = !!Rec && !navigator.brave;
 let app = null;           // hooks from app.js: { go, search, openNP, closeNP, lyrics, back, toast }
-let rec = null, listening = false, open = false, ducked = false, keep = false, closeTimer = null, usedMic = false;
+let rec = null, listening = false, open = false, ducked = false, keep = false, closeTimer = null, usedMic = false, micEndedAt = 0;
+const IOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const NO_SPEECH_CLOSE = 3500; // closes this fast when it didn't hear anything
 
 const rand = a => a[Math.floor(Math.random() * a.length)];
 
@@ -2964,15 +4555,22 @@ let voice = null;
 // (Browsers can't use Siri's own voice, but Apple's Premium/Enhanced voices, Edge's "Natural"
 // voices and Chrome's Google voices sound close to it.)
 const NOVELTY = /\b(albert|bad news|bahh|bells|boing|bubbles|cellos|deranged|good news|hysterical|jester|organ|pipe organ|superstar|trinoids|whisper|wobble|zarvox|fred|junior|ralph|kathy|princess|bruce|agnes|vicki|victoria|grandma|grandpa|eddy|flo|reed|rocko|sandy|shelley|espeak|compact|robot|novelty)\b/i;
+// iPhone/iPad: voice NAMES don't say how good a voice is ("Samantha" can be the tiny robotic "compact"
+// voice or the downloaded Enhanced one) — the voiceURI does (com.apple.voice.compact… / .enhanced… /
+// .premium… / …siri…). Eloquence voices (Eddy, Flo, Reed…) are the robotic ones.
+const quality = v => (v.voiceURI || '') + ' ' + v.name;
+const isGreat = v => !!v && /natural|neural|premium|enhanced|siri|^google /i.test(quality(v));
 function voiceScore(v) {
   const lang = (navigator.language || 'en-US').toLowerCase(), base = lang.slice(0, 2);
-  const vl = v.lang.toLowerCase().replace('_', '-'), n = v.name;
+  const vl = v.lang.toLowerCase().replace('_', '-'), n = v.name, q = quality(v);
   let s = 0;
   if (vl === lang) s += 40; else if (vl.startsWith(base)) s += 28; else return -100;
   if (/natural|neural/i.test(n)) s += 60;                          // Edge / Windows "… Online (Natural)"
-  if (/premium/i.test(n)) s += 58;                                 // Apple downloadable Premium voices
-  if (/enhanced/i.test(n)) s += 50;                                // Apple Enhanced
-  if (/siri/i.test(n)) s += 55;
+  if (/premium/i.test(q)) s += 58;                                 // Apple downloadable Premium voices
+  if (/enhanced/i.test(q)) s += 50;                                // Apple Enhanced
+  if (/siri/i.test(q)) s += 55;
+  if (/\.compact\.|compact/i.test(q)) s -= 30;                     // Apple's small built-in voices: robotic
+  if (/eloquence/i.test(q)) s -= 120;
   if (/^google /i.test(n)) s += 34;                                // Chrome network voices
   if (/\b(ava|zoe|evan|nathan|noelle|samantha|allison|susan|serena|karen|moira|tessa|daniel|aria|jenny|michelle|ana|emma|brian|andrew|ava multilingual|libby|sonia|ryan|natasha|william)\b/i.test(n)) s += 14;
   if (NOVELTY.test(n)) s -= 120;
@@ -3004,9 +4602,33 @@ if ('speechSynthesis' in window) { speechSynthesis.onvoiceschanged = () => { voi
 
 // Dip the music while listening/talking. This never changes your saved volume, so the music
 // always comes back exactly as loud as it was.
+// The music stays silent the whole time the assistant is on screen, and comes back when it closes.
 function duck(on) {
+  if (!on && open) return;
   if (on === ducked) return;
   ducked = on; player.duck(on);
+}
+// A bright, loud three-note chime every time the assistant starts listening
+let actx = null;
+function unlockChime() { try { const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return null; actx = actx || new AC(); if (actx.state === 'suspended') actx.resume(); return actx; } catch { return null; } }
+function chime() {
+  const ac = unlockChime(); if (!ac) return;
+  try {
+    const t = ac.currentTime + 0.02;
+    const out = ac.createDynamicsCompressor ? ac.createDynamicsCompressor() : ac.createGain();
+    const master = ac.createGain(); master.gain.value = 1;
+    master.connect(out); out.connect(ac.destination);
+    [[1046.5, 0], [1318.5, 0.09], [2093, 0.18]].forEach(([f, d]) => {
+      for (const [mult, amp] of [[1, 0.6], [2, 0.18], [3, 0.06]]) {
+        const o = ac.createOscillator(), g = ac.createGain();
+        o.type = 'sine'; o.frequency.value = f * mult;
+        g.gain.setValueAtTime(0.0001, t + d);
+        g.gain.exponentialRampToValueAtTime(amp, t + d + 0.012);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + d + 0.6);
+        o.connect(g); g.connect(master); o.start(t + d); o.stop(t + d + 0.65);
+      }
+    });
+  } catch { }
 }
 // After using the microphone, phones keep audio in "phone call" mode (thin, quiet sound).
 // Hand the audio back to music mode and gently restart the output so it sounds right again.
@@ -3019,7 +4641,11 @@ function fail(text) { keep = true; return say(text); }
 function say(text, { show = true } = {}) {
   if (show) setReply(text);
   if (!('speechSynthesis' in window)) return Promise.resolve();
-  return new Promise(res => {
+  return new Promise(async res => {
+    // Right after the microphone, iPhones still route sound like a phone call (thin, robotic).
+    // Switch back to music audio and give it a moment before talking.
+    player.audioMode('playback');
+    if (IOS && Date.now() - micEndedAt < 700) await new Promise(r => setTimeout(r, 700 - (Date.now() - micEndedAt)));
     let done = false;
     const finish = () => { if (done) return; done = true; clearTimeout(guard); setState(listening ? 'listening' : 'idle'); if (!listening) duck(false); res(); };
     // Some phones never fire "end" for speech — don't leave the music dipped forever
@@ -3030,13 +4656,16 @@ function say(text, { show = true } = {}) {
       // Speak sentence by sentence with a natural pace: sounds less robotic, and avoids
       // Chrome cutting long speech off
       const spoken = text.replace(/BAZINGA!/g, 'Bazinga').replace(/\s*—\s*/g, ', ');
-      const parts = spoken.match(/[^.!?]+[.!?]*/g) || [spoken];
+      // iPhone: one utterance (natural flow, no gaps between sentences). Chrome cuts long speech off, so it goes sentence by sentence.
+      const parts = IOS ? [spoken] : (spoken.match(/[^.!?]+[.!?]*/g) || [spoken]);
       setState('speaking'); duck(true);
+      // On iPhone a "compact" voice sounds robotic; the phone's own default voice (Settings → Accessibility →
+      // Spoken Content) is usually the Siri-quality one, so use it unless a premium/enhanced voice was found or chosen.
+      const useVoice = voice && (!IOS || isGreat(voice) || voicePref) ? voice : null;
       parts.forEach((part, i) => {
         const u = new SpeechSynthesisUtterance(part.trim());
-        if (voice) { u.voice = voice; u.lang = voice.lang; }
-        const natural = voice && /natural|neural|premium|enhanced|siri/i.test(voice.name);
-        u.rate = (natural ? 1 : 0.97) * rate; u.pitch = 1; u.volume = 1;
+        if (useVoice) { u.voice = useVoice; u.lang = useVoice.lang; } else u.lang = navigator.language || 'en-US';
+        u.rate = (isGreat(useVoice) || !useVoice ? 1 : 0.97) * rate; u.pitch = 1; u.volume = 1;
         if (i === parts.length - 1) { u.onend = finish; }
         u.onerror = finish;
         speechSynthesis.speak(u);
@@ -3075,6 +4704,7 @@ function initVoice(hooks) {
     if (c?.dataset.vc === 'yes' || c?.dataset.vc === 'no') { stopListening(); setHeard(c.dataset.vc === 'yes' ? 'Yes' : 'No'); handle(c.dataset.vc); }
     const s = e.target.closest('[data-vc-say]'); if (s) { setHeard(s.dataset.vcSay); handle(s.dataset.vcSay); }
   });
+  ['focus', 'input'].forEach(ev => wrap.querySelector('.vc-form input').addEventListener(ev, () => clearTimeout(closeTimer)));
   wrap.querySelector('.vc-form').addEventListener('submit', e => {
     e.preventDefault(); const q = e.target.q.value.trim(); if (!q) return;
     e.target.q.value = ''; stopListening(); setHeard(q); handle(q);
@@ -3087,6 +4717,9 @@ function openVoice({ listenNow = true, fromWake = false } = {}) {
   if (!fromWake) stopWake();
   clearTimeout(closeTimer); keep = false;
   open = true; v.hidden = false; requestAnimationFrame(() => v.classList.add('on'));
+  micUI(true);
+  unlockChime();
+  duck(true);
   setHeard('');
   setReply(canListen ? rand(['I\'m listening…', 'Go ahead, I\'m listening.', 'What do you want to hear?']) : 'Type what you\'d like — for example "Play Tapout by Rich Gang"');
   // Unlock speech on iOS: speak an empty utterance inside the tap
@@ -3094,12 +4727,35 @@ function openVoice({ listenNow = true, fromWake = false } = {}) {
   if (!listenNow) return;
   if (canListen) listen(); else v.querySelector('input').focus();
 }
+// Close by itself once there's nothing left to do: right after a finished task, or after a short
+// pause when it couldn't help (so you can try again) — it never just sits on screen.
+function scheduleClose(ms) {
+  clearTimeout(closeTimer);
+  closeTimer = setTimeout(() => {
+    const typing = document.activeElement && el()?.contains(document.activeElement) && document.activeElement.matches('input') && document.activeElement.value;
+    if (!open || listening || pending || typing) return;
+    let speaking = false; try { speaking = speechSynthesis.speaking; } catch { }
+    if (speaking) return scheduleClose(600);
+    close();
+  }, ms);
+}
+// Mic buttons go back to normal: no ring, no stuck tap/hover highlight, no focus (Safari keeps these otherwise)
+function micUI(on) {
+  document.body.classList.toggle('voice-on', !!on);
+  if (on) return;
+  try { const a = document.activeElement; if (a && a !== document.body && !el()?.contains(a)) a.blur(); else a?.blur?.(); } catch { }
+  document.querySelectorAll('[data-act="voice"]').forEach(b => { b.classList.remove('on', 'active'); b.removeAttribute('aria-pressed'); });
+}
 function close() {
+  open = false;
+  micUI(false); // first, so nothing below can leave the mic looking active
   clearTimeout(closeTimer); pending = null; confirmUI(false);
   stopListening(); try { speechSynthesis.cancel(); } catch { }
-  restoreAudio();
+  try { restoreAudio(); } catch { }
+  // Safari: make sure the microphone is really released (no recogniser left running unless "Hey Bazinga" is on)
+  if (!wakeOn) stopWake();
   const v = el(); if (!v) return;
-  open = false; v.classList.remove('on'); setTimeout(() => { if (!open) v.hidden = true; }, 220);
+  v.classList.remove('on'); setTimeout(() => { if (!open) v.hidden = true; }, 220);
   scheduleWake(1200);
 }
 
@@ -3116,6 +4772,7 @@ function listen() {
   rec.interimResults = true; rec.continuous = false; rec.maxAlternatives = 5;
   let final = '', finals = [];
   rec.onstart = () => { listening = true; setState('listening'); duck(true); };
+  chime();
   rec.onresult = e => {
     let interim = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
@@ -3130,19 +4787,20 @@ function listen() {
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') setReply('I need microphone access. Allow it in your browser\'s site settings, or type below.');
     else if (e.error === 'no-speech') setReply('I didn\'t hear anything. Tap the orb and try again.');
     else if (e.error === 'network') setReply('Voice recognition needs internet. You can type instead.');
+    scheduleClose(e.error === 'no-speech' || e.error === 'aborted' ? NO_SPEECH_CLOSE : 8000);
   };
   rec.onend = () => {
-    listening = false; setState('idle'); rec = null;
+    listening = false; setState('idle'); rec = null; micEndedAt = Date.now();
     player.audioMode('playback'); // release the microphone's audio mode right away
     const alts = [];
     for (let k = 1; k < 5; k++) { const a = finals.map(f => f[k] || f[0]).join(' ').trim(); if (a && a !== final.trim() && !alts.includes(a)) alts.push(a); }
-    if (final.trim()) handle(final.trim(), alts); else restoreAudio();
+    if (final.trim()) handle(final.trim(), alts); else { restoreAudio(); if (!pending) scheduleClose(NO_SPEECH_CLOSE); }
   };
   try { rec.start(); } catch { player.audioMode('playback'); }
 }
 function stopListening() {
   const r = rec; rec = null;
-  if (r) { r.onend = r.onresult = r.onerror = null; try { r.abort(); } catch { } try { r.stop(); } catch { } player.audioMode('playback'); }
+  if (r) { r.onend = r.onresult = r.onerror = null; try { r.abort(); } catch { } try { r.stop(); } catch { } player.audioMode('playback'); micEndedAt = Date.now(); }
   listening = false;
 }
 
@@ -3390,7 +5048,7 @@ async function answer(q) {
   return decide(p.action, [q], { shuffle: p.opts.shuffle });
 }
 
-const PAGES = { home: '#/home', library: '#/library/songs', songs: '#/library/songs', 'liked songs': '#/library/liked', likes: '#/library/liked', liked: '#/library/liked', playlists: '#/library/playlists', albums: '#/library/albums', artists: '#/library/artists', search: '#/search', settings: '#/settings', import: '#/import', offline: '#/offline', queue: '#/queue', 'privacy policy': '#/legal', terms: '#/legal' };
+const PAGES = { home: '#/home', library: '#/library/liked', songs: '#/library/songs', 'liked songs': '#/library/liked', likes: '#/library/liked', liked: '#/library/liked', playlists: '#/library/playlists', albums: '#/library/albums', artists: '#/library/artists', search: '#/search', settings: '#/settings', import: '#/import', offline: '#/offline', queue: '#/queue', 'privacy policy': '#/legal', terms: '#/legal' };
 
 async function handle(raw, alts = []) {
   const q = clean(raw);
@@ -3404,7 +5062,7 @@ async function handle(raw, alts = []) {
   if (!listening) setState('idle');
   restoreAudio();
   // Task done: close the assistant (stays open if it couldn't help, so you can try again)
-  if (!keep && open && !listening) closeTimer = setTimeout(() => { if (!listening && !keep) close(); }, 700);
+  if (open && !listening && !pending) scheduleClose(keep ? 8000 : 600);
 }
 
 async function run(q, alts = []) {
@@ -3474,6 +5132,7 @@ async function run(q, alts = []) {
 const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
 
 
+
 // ---------- "Hey BAZINGA" — hands-free wake word (opt-in, Settings → Voice assistant) ----------
 // While it's on and BAZINGA! is open on screen, the browser listens in the background. Saying
 // "Hey Bazinga" (or just "Bazinga") opens the assistant; "Hey Bazinga, play my liked songs"
@@ -3482,8 +5141,10 @@ const WAKE = /\b(?:hey|hi|okay|ok|yo|a)?[\s,]*(ba[\s-]?[sz]ing(?:a|er|ah|uh|o)|b
 let wakeOn = false, wakeRec = null, wakeTimer = null, wakeFails = 0, wakeHeard = false, wakeHeardTimer = null, wakeNeedsTap = false;
 const wakeSupported = canListen;
 const wakeActive = () => wakeOn;
+// "Hey Bazinga" background listening has been retired: the microphone is only ever on while the
+// assistant is open. setWake() always turns it off (kept so older saved settings can't switch it on).
 function setWake(on) {
-  wakeOn = !!on && canListen;
+  wakeOn = false;
   if (wakeOn) { wakeFails = 0; startWake(); } else stopWake();
   emit('wake', wakeOn);
 }
@@ -3511,7 +5172,7 @@ function startWake() {
         if (!wakeHeard) {               // show the assistant right away…
           wakeHeard = true;
           openVoice({ listenNow: false, fromWake: true }); // keep this listener going to catch the request
-          setState('listening'); setReply('I\'m listening…'); duck(true);
+          setState('listening'); setReply('I\'m listening…'); duck(true); chime();
           clearTimeout(wakeHeardTimer);
           wakeHeardTimer = setTimeout(() => finishWake(''), 3500);
         }
@@ -3549,6 +5210,9 @@ function finishWake(rest) {
   else { setReply(rand(['Yes?', 'I\'m listening…', 'What do you want to hear?'])); setTimeout(() => { if (open && !listening) listen(); }, 120); }
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopWake(); else scheduleWake(400); });
+// Coming back to the page (Safari restores pages from its back/forward cache): the mic look must match reality
+window.addEventListener('pageshow', () => micUI(open));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) micUI(open); });
 
 return { canListen, voiceOptions, setVoicePrefs, previewVoice, initVoice, openVoice, wakeSupported, wakeActive, setWake };
 })();
@@ -3556,11 +5220,11 @@ return { canListen, voiceOptions, setVoicePrefs, previewVoice, initVoice, openVo
 const __m_legal = (() => {
 // Privacy Policy & Terms of Use. Bump TERMS_VERSION whenever the text changes —
 // every user will then be asked to accept again.
-const TERMS_VERSION = '2026-10-23.3';
+const TERMS_VERSION = '2026-10-30.2';
 const OWNER = 'Abbel Dawit';
 
 const LEGAL_HTML = `
-<p class="tiny muted">Last updated: 23 October 2026 · Version ${TERMS_VERSION}</p>
+<p class="tiny muted">Last updated: 30 October 2026 · Version ${TERMS_VERSION}</p>
 
 <h3>Terms of Use</h3>
 <p>BAZINGA! ("the App") is a free, personal project made available by ${OWNER} ("we", "us"). By creating a profile or otherwise using the App you agree to these Terms and the Privacy Policy below. If you do not agree, do not use the App.</p>
@@ -3595,18 +5259,18 @@ const LEGAL_HTML = `
 <p>You agree to defend, indemnify and hold harmless ${OWNER} and any contributors from any claims, damages, costs and expenses (including reasonable legal fees) arising from your use of the App, your content, or your breach of these Terms or of any third party's rights or terms.</p>
 
 <h4>8. Changes and ending use</h4>
-<p>We may change, suspend or discontinue the App, or update these Terms, at any time without notice. If the Terms change, the App will ask you to accept the new version before continuing. You can stop using the App at any time and delete your account and all its data from Settings.</p>
+<p>We may change, suspend or discontinue the App, or update these Terms, at any time without notice. If the Terms change, the App will ask you to accept the new version before continuing. You can stop using the App at any time and delete all its data from Settings.</p>
 
 <h4>9. General</h4>
 <p>If any part of these Terms is found unenforceable, the rest remains in effect. These Terms are the entire agreement between you and us about the App.</p>
 
 <h3>Privacy Policy</h3>
 <h4>What we collect</h4>
-<p><b>If you use BAZINGA! without an account: nothing.</b> There are no analytics and no advertising, and we never receive your username, profile picture, music library, listening history or backups.</p>
-<p><b>If you create an account</b> (optional), we store, in our Supabase database and storage: your email address (or the name and email your Google or Discord account shares with us), your username and profile picture, the date you accepted these terms, and a copy of your music library (songs, likes, playlists, albums, YouTube matches and app settings, but never your API keys, tokens or offline music files) so it can sync between your devices. Passwords are handled by Supabase and stored only as secure hashes. We don't sell or share this data with anyone, and only you can read it. You can delete your account and all of this data at any time in <b>Settings → Delete account</b>; signing out lets you keep or remove the copy on a device.</p>
+<p><b>There are no accounts, no sign-in and no analytics.</b> We never ask for your name, email or password, and there is no advertising.</p>
+<p><b>If you turn on device sync</b> (optional, Settings → Sync your devices), your device makes a random sync key and encrypts a copy of your music library (songs, likes, playlists, albums, YouTube matches, your display name and picture, and app settings, but never your API keys, tokens or offline music files) <b>before</b> it leaves the device. The encrypted copy is passed between your devices through ntfy.sh, a free public relay service, under a topic name derived from the key, together with a short device label such as "Safari on iPhone". Copies there expire after about 3 hours. Neither we nor ntfy.sh receive the key itself, so nobody else can read your library. If you create an 8-character short code, your sync key is posted to the relay encrypted with that code, and the app only accepts it for 15 minutes. Anyone you give your sync link, QR code or short code to can see and change your synced library, so share them only with your own devices. You can stop syncing at any time in <b>Settings → Sync your devices</b>.</p>
 
 <h4>What is stored on your device</h4>
-<p>Your username, profile picture, library, playlists, albums, YouTube matches, settings, any music files you add, any Spotify sign-in token, and automatic backups are stored only in your browser's storage on your device (and in any backup file you choose to save). You can erase all of it at any time with <b>Settings → Delete account</b>.</p>
+<p>Your display name, profile picture, library, playlists, albums, YouTube matches, settings, any music files you add, any Spotify sign-in token, and automatic backups are stored only in your browser's storage on your device (and in any backup file you choose to save). You can erase all of it at any time with <b>Settings → Erase this device</b>.</p>
 
 <h4>Third-party services your device talks to</h4>
 <p>To work, the App sends requests directly from your device to these services, which receive your IP address and the search terms or IDs needed. Their own privacy policies apply:</p>
@@ -3617,10 +5281,8 @@ const LEGAL_HTML = `
 <li><b>Deezer API</b> — to find missing cover art and artist photos.</li>
 <li><b>Genius</b> — only when you open lyrics: to find the song and show Genius's official lyrics widget (and, if you add one, using your own Genius access token).</li>
 <li><b>Spotify</b> — only if you choose to connect it, to read your Liked Songs and playlists.</li>
-<li><b>Supabase</b> — only if you create an account: hosts accounts, sign-in emails and your synced library.</li>
-<li><b>Google or Discord sign-in</b> — only if you choose "Continue with Google/Discord": shares your name, email and picture with BAZINGA! for your account.</li>
+<li><b>ntfy.sh</b> — only if you turn on device sync: relays the encrypted copy of your library between your devices (<a href="https://docs.ntfy.sh/privacy/" target="_blank" rel="noopener">ntfy.sh privacy policy</a>).</li>
 <li><b>Google / YouTube account</b> — only if you choose to connect it (see below).</li>
-<li><b>Buy Me a Coffee</b> — only if you choose to send a tip; payments happen on their site and BAZINGA! never sees your payment details.</li>
 <li><b>Google Fonts</b> and <b>GitHub Pages</b> — to load the App's fonts and files.</li>
 </ul>
 
@@ -3643,19 +5305,539 @@ const LEGAL_HTML = `
 
 return { TERMS_VERSION, OWNER, LEGAL_HTML };
 })();
+// ---------- qr.js ----------
+const __m_qr = (() => {
+// Tiny QR code maker (byte mode, error correction M), drawn as an SVG.
+// Self-contained so the app needs no extra download. Based on the QR Code spec (ISO/IEC 18004).
+const ECC_PER_BLOCK_M = [-1, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28];
+const BLOCKS_M = [-1, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49];
+const FORMAT_M = 0;
+
+function rawModules(ver) {
+  let r = (16 * ver + 128) * ver + 64;
+  if (ver >= 2) { const n = Math.floor(ver / 7) + 2; r -= (25 * n - 10) * n - 55; if (ver >= 7) r -= 36; }
+  return r;
+}
+const dataCodewords = ver => Math.floor(rawModules(ver) / 8) - ECC_PER_BLOCK_M[ver] * BLOCKS_M[ver];
+
+function gfMul(x, y) {
+  let z = 0;
+  for (let i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11D); z ^= ((y >>> i) & 1) * x; }
+  return z & 0xFF;
+}
+function rsDivisor(deg) {
+  const r = new Array(deg).fill(0); r[deg - 1] = 1;
+  let root = 1;
+  for (let i = 0; i < deg; i++) {
+    for (let j = 0; j < deg; j++) { r[j] = gfMul(r[j], root); if (j + 1 < deg) r[j] ^= r[j + 1]; }
+    root = gfMul(root, 0x02);
+  }
+  return r;
+}
+function rsRemainder(data, div) {
+  const r = div.map(() => 0);
+  for (const b of data) {
+    const f = b ^ r.shift(); r.push(0);
+    div.forEach((c, i) => { r[i] ^= gfMul(c, f); });
+  }
+  return r;
+}
+function alignPositions(ver, size) {
+  if (ver === 1) return [];
+  const n = Math.floor(ver / 7) + 2;
+  const step = ver === 32 ? 26 : Math.ceil((ver * 4 + 4) / (n * 2 - 2)) * 2;
+  const out = [6];
+  for (let pos = size - 7; out.length < n; pos -= step) out.splice(1, 0, pos);
+  return out;
+}
+
+function qrMatrix(text) {
+  const bytes = [...new TextEncoder().encode(text)];
+  let ver = 1;
+  for (; ver <= 40; ver++) {
+    const cc = ver < 10 ? 8 : 16;
+    if (4 + cc + bytes.length * 8 <= dataCodewords(ver) * 8) break;
+  }
+  if (ver > 40) throw new Error('Too long for a QR code');
+  const cap = dataCodewords(ver) * 8;
+  // bit stream
+  const bits = [];
+  const put = (v, n) => { for (let i = n - 1; i >= 0; i--) bits.push((v >>> i) & 1); };
+  put(4, 4); put(bytes.length, ver < 10 ? 8 : 16); bytes.forEach(b => put(b, 8));
+  put(0, Math.min(4, cap - bits.length));
+  put(0, (8 - bits.length % 8) % 8);
+  for (let p = 0xEC; bits.length < cap; p ^= 0xEC ^ 0x11) put(p, 8);
+  const data = [];
+  for (let i = 0; i < bits.length; i += 8) data.push(bits.slice(i, i + 8).reduce((a, b) => (a << 1) | b, 0));
+  // error correction + interleave
+  const nBlocks = BLOCKS_M[ver], eccLen = ECC_PER_BLOCK_M[ver], raw = Math.floor(rawModules(ver) / 8);
+  const nShort = nBlocks - raw % nBlocks, shortLen = Math.floor(raw / nBlocks);
+  const div = rsDivisor(eccLen), blocks = [];
+  for (let i = 0, k = 0; i < nBlocks; i++) {
+    const dat = data.slice(k, k + shortLen - eccLen + (i < nShort ? 0 : 1)); k += dat.length;
+    const ecc = rsRemainder(dat, div);
+    if (i < nShort) dat.push(0);
+    blocks.push(dat.concat(ecc));
+  }
+  const all = [];
+  for (let i = 0; i < blocks[0].length; i++) blocks.forEach((b, j) => { if (i !== shortLen - eccLen || j >= nShort) all.push(b[i]); });
+
+  // modules
+  const size = ver * 4 + 17;
+  const M = Array.from({ length: size }, () => new Array(size).fill(false));
+  const F = Array.from({ length: size }, () => new Array(size).fill(false));
+  const fn = (x, y, dark) => { M[y][x] = dark; F[y][x] = true; };
+  for (let i = 0; i < size; i++) { fn(6, i, i % 2 === 0); fn(i, 6, i % 2 === 0); }
+  for (const [cx, cy] of [[3, 3], [size - 4, 3], [3, size - 4]])
+    for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+      const x = cx + dx, y = cy + dy, d = Math.max(Math.abs(dx), Math.abs(dy));
+      if (x >= 0 && x < size && y >= 0 && y < size) fn(x, y, d !== 2 && d !== 4);
+    }
+  const al = alignPositions(ver, size), last = al.length - 1;
+  al.forEach((ax, i) => al.forEach((ay, j) => {
+    if ((i === 0 && j === 0) || (i === 0 && j === last) || (i === last && j === 0)) return;
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) fn(ax + dx, ay + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+  }));
+  const drawFormat = mask => {
+    const d = FORMAT_M << 3 | mask;
+    let r = d; for (let i = 0; i < 10; i++) r = (r << 1) ^ ((r >>> 9) * 0x537);
+    const b = ((d << 10) | r) ^ 0x5412, bit = i => ((b >>> i) & 1) === 1;
+    for (let i = 0; i <= 5; i++) fn(8, i, bit(i));
+    fn(8, 7, bit(6)); fn(8, 8, bit(7)); fn(7, 8, bit(8));
+    for (let i = 9; i < 15; i++) fn(14 - i, 8, bit(i));
+    for (let i = 0; i < 8; i++) fn(size - 1 - i, 8, bit(i));
+    for (let i = 8; i < 15; i++) fn(8, size - 15 + i, bit(i));
+    fn(8, size - 8, true);
+  };
+  drawFormat(0);
+  if (ver >= 7) {
+    let r = ver; for (let i = 0; i < 12; i++) r = (r << 1) ^ ((r >>> 11) * 0x1F25);
+    const b = ver << 12 | r;
+    for (let i = 0; i < 18; i++) { const bit = ((b >>> i) & 1) === 1, a = size - 11 + i % 3, c = Math.floor(i / 3); fn(a, c, bit); fn(c, a, bit); }
+  }
+  // data, zig-zag
+  let i = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let v = 0; v < size; v++) for (let j = 0; j < 2; j++) {
+      const x = right - j, up = ((right + 1) & 2) === 0, y = up ? size - 1 - v : v;
+      if (!F[y][x] && i < all.length * 8) { M[y][x] = ((all[i >>> 3] >>> (7 - (i & 7))) & 1) === 1; i++; }
+    }
+  }
+  // pick the mask that's easiest to scan
+  const maskFn = [(x, y) => (x + y) % 2 === 0, (x, y) => y % 2 === 0, x => x % 3 === 0, (x, y) => (x + y) % 3 === 0,
+    (x, y) => (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0, (x, y) => x * y % 2 + x * y % 3 === 0,
+    (x, y) => (x * y % 2 + x * y % 3) % 2 === 0, (x, y) => ((x + y) % 2 + x * y % 3) % 2 === 0];
+  const apply = m => { for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (!F[y][x] && maskFn[m](x, y)) M[y][x] = !M[y][x]; };
+  const penalty = () => {
+    let p = 0, dark = 0;
+    for (let y = 0; y < size; y++) for (const horiz of [true, false]) {
+      let run = 0, prev = null;
+      for (let x = 0; x < size; x++) {
+        const c = horiz ? M[y][x] : M[x][y];
+        if (c === prev) { run++; if (run === 5) p += 3; else if (run > 5) p++; } else { run = 1; prev = c; }
+      }
+    }
+    for (let y = 0; y < size - 1; y++) for (let x = 0; x < size - 1; x++) { const c = M[y][x]; if (c === M[y][x + 1] && c === M[y + 1][x] && c === M[y + 1][x + 1]) p += 3; }
+    for (const row of M) for (const c of row) if (c) dark++;
+    return p + Math.floor(Math.abs(dark * 20 - size * size * 10) / (size * size)) * 10;
+  };
+  let best = 0, bestP = Infinity;
+  for (let m = 0; m < 8; m++) { apply(m); drawFormat(m); const p = penalty(); if (p < bestP) { bestP = p; best = m; } apply(m); }
+  apply(best); drawFormat(best);
+  return M;
+}
+
+function qrSVG(text, { dark = '#000', light = '#fff', quiet = 4 } = {}) {
+  const M = qrMatrix(text), n = M.length + quiet * 2;
+  let d = '';
+  M.forEach((row, y) => row.forEach((c, x) => { if (c) d += `M${x + quiet} ${y + quiet}h1v1h-1z`; }));
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n} ${n}" shape-rendering="crispEdges" role="img" aria-label="QR code"><rect width="${n}" height="${n}" fill="${light}"/><path d="${d}" fill="${dark}"/></svg>`;
+}
+
+// =====================================================================================================
+// Reading QR codes — for browsers with no built-in QR reader (iPhone/iPad Safari, Firefox). Finds the
+// code in a picture (camera frame or photo), straightens it, fixes damaged parts (Reed–Solomon) and
+// reads the text. Works on BAZINGA!'s own codes and ordinary QR codes (any error-correction level).
+// =====================================================================================================
+const ECC_PER_BLOCK = [ // [L, M, Q, H][version]
+  [-1, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+  ECC_PER_BLOCK_M,
+  [-1, 13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+  [-1, 17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30]
+];
+const BLOCKS = [
+  [-1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25],
+  BLOCKS_M,
+  [-1, 1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68],
+  [-1, 1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81]
+];
+const ECL_OF_BITS = [1, 0, 3, 2]; // format bits 00=M 01=L 10=H 11=Q  →  index into [L, M, Q, H]
+
+// GF(256) for error correction
+const EXP = new Uint8Array(512), LOG = new Uint8Array(256);
+{ let x = 1; for (let i = 0; i < 255; i++) { EXP[i] = x; LOG[x] = i; x <<= 1; if (x & 0x100) x ^= 0x11D; } for (let i = 255; i < 512; i++) EXP[i] = EXP[i - 255]; }
+const gm = (a, b) => (a && b ? EXP[LOG[a] + LOG[b]] : 0);
+const gd = (a, b) => (a ? EXP[(LOG[a] + 255 - LOG[b]) % 255] : 0);
+// Fix up to nsym/2 wrong bytes in one block (data + error-correction bytes). Returns the fixed block or null.
+function rsFix(cw, nsym) {
+  const n = cw.length, S = new Array(nsym).fill(0);
+  let bad = false;
+  for (let j = 0; j < nsym; j++) { let s = 0; const a = EXP[j]; for (let i = 0; i < n; i++) s = gm(s, a) ^ cw[i]; S[j] = s; if (s) bad = true; }
+  if (!bad) return cw;
+  // Berlekamp–Massey: the error locator
+  let C = [1], B = [1], L = 0, m = 1, b = 1;
+  for (let k = 0; k < nsym; k++) {
+    let d = S[k]; for (let i = 1; i <= L; i++) d ^= gm(C[i] || 0, S[k - i]);
+    if (!d) { m++; continue; }
+    const T = C.slice(), f = gd(d, b);
+    while (C.length < B.length + m) C.push(0);
+    for (let i = 0; i < B.length; i++) C[i + m] ^= gm(f, B[i]);
+    if (2 * L <= k) { L = k + 1 - L; B = T; b = d; m = 1; } else m++;
+  }
+  if (2 * L > nsym) return null;
+  // Chien search: where the errors are
+  const pos = [];
+  for (let i = 0; i < n; i++) {
+    const p = n - 1 - i, xinv = EXP[(255 - p) % 255];
+    let v = 0; for (let k = C.length - 1; k >= 0; k--) v = gm(v, xinv) ^ C[k];
+    if (!v) pos.push(i);
+  }
+  if (pos.length !== L) return null;
+  // Forney: how wrong each one is
+  const O = new Array(nsym).fill(0);
+  for (let i = 0; i < nsym; i++) for (let k = 0; k <= i && k < C.length; k++) O[i] ^= gm(S[i - k], C[k]);
+  const out = cw.slice();
+  for (const i of pos) {
+    const p = n - 1 - i, X = EXP[p], xinv = EXP[(255 - p) % 255];
+    let ov = 0; for (let k = nsym - 1; k >= 0; k--) ov = gm(ov, xinv) ^ O[k];
+    let dv = 0; for (let k = 1; k < C.length; k += 2) { let t = C[k]; for (let r = 0; r < k - 1; r++) t = gm(t, xinv); dv ^= t; }
+    if (!dv) return null;
+    out[i] ^= gm(X, gd(ov, dv));
+  }
+  return out;
+}
+
+const MASKS = [(x, y) => (x + y) % 2 === 0, (x, y) => y % 2 === 0, x => x % 3 === 0, (x, y) => (x + y) % 3 === 0,
+  (x, y) => (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0, (x, y) => x * y % 2 + x * y % 3 === 0,
+  (x, y) => (x * y % 2 + x * y % 3) % 2 === 0, (x, y) => ((x + y) % 2 + x * y % 3) % 2 === 0];
+function functionMask(ver) {
+  const size = ver * 4 + 17, F = Array.from({ length: size }, () => new Uint8Array(size));
+  const set = (x, y) => { if (x >= 0 && y >= 0 && x < size && y < size) F[y][x] = 1; };
+  for (let i = 0; i < size; i++) { set(6, i); set(i, 6); }
+  for (const [cx, cy] of [[3, 3], [size - 4, 3], [3, size - 4]]) for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) set(cx + dx, cy + dy);
+  const al = alignPositions(ver, size), last = al.length - 1;
+  al.forEach((ax, i) => al.forEach((ay, j) => {
+    if ((i === 0 && j === 0) || (i === 0 && j === last) || (i === last && j === 0)) return;
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) set(ax + dx, ay + dy);
+  }));
+  for (let i = 0; i <= 8; i++) { set(8, i); set(i, 8); }
+  for (let i = 0; i < 8; i++) { set(size - 1 - i, 8); set(8, size - 1 - i); }
+  if (ver >= 7) for (let i = 0; i < 18; i++) { const a = size - 11 + i % 3, c = Math.floor(i / 3); set(a, c); set(c, a); }
+  return F;
+}
+const FORMATS = [];
+for (let d = 0; d < 32; d++) { let r = d; for (let i = 0; i < 10; i++) r = (r << 1) ^ ((r >>> 9) * 0x537); FORMATS.push([((d << 10) | r) ^ 0x5412, d]); }
+const VERSIONS = [];
+for (let v = 7; v <= 40; v++) { let r = v; for (let i = 0; i < 12; i++) r = (r << 1) ^ ((r >>> 11) * 0x1F25); VERSIONS.push([(v << 12) | r, v]); }
+const popc = x => { let c = 0; while (x) { x &= x - 1; c++; } return c; };
+const nearest = (table, v, maxd) => { let best = null, bd = maxd + 1; for (const [w, d] of table) { const k = popc(w ^ v); if (k < bd) { bd = k; best = d; } } return best; };
+
+// M[y][x] = true for dark. Returns the text, or null.
+function decodeMatrix(M) {
+  const size = M.length;
+  if (size < 21 || (size - 17) % 4) return null;
+  const dark = (x, y) => !!M[y][x];
+  let f1 = 0, f2 = 0;
+  for (let i = 0; i <= 5; i++) f1 |= dark(8, i) << i;
+  f1 |= dark(8, 7) << 6; f1 |= dark(8, 8) << 7; f1 |= dark(7, 8) << 8;
+  for (let i = 9; i < 15; i++) f1 |= dark(14 - i, 8) << i;
+  for (let i = 0; i < 8; i++) f2 |= dark(size - 1 - i, 8) << i;
+  for (let i = 8; i < 15; i++) f2 |= dark(8, size - 15 + i) << i;
+  let fmt = nearest(FORMATS, f1, 3); if (fmt === null) fmt = nearest(FORMATS, f2, 3);
+  if (fmt === null) return null;
+  const ecl = ECL_OF_BITS[fmt >> 3], mask = MASKS[fmt & 7];
+  let ver = (size - 17) / 4;
+  if (ver >= 7) {
+    let v1 = 0, v2 = 0;
+    for (let i = 0; i < 18; i++) { const a = size - 11 + i % 3, c = Math.floor(i / 3); v1 |= dark(a, c) << i; v2 |= dark(c, a) << i; }
+    const vv = nearest(VERSIONS, v1, 3) ?? nearest(VERSIONS, v2, 3);
+    if (vv !== null && vv !== ver) return null; // the grid was read at the wrong size
+  }
+  const F = functionMask(ver), raw = Math.floor(rawModules(ver) / 8), cw = new Uint8Array(raw);
+  let bit = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let v = 0; v < size; v++) for (let j = 0; j < 2; j++) {
+      const x = right - j, up = ((right + 1) & 2) === 0, y = up ? size - 1 - v : v;
+      if (F[y][x] || bit >= raw * 8) continue;
+      if (dark(x, y) !== mask(x, y)) cw[bit >>> 3] |= 0x80 >>> (bit & 7);
+      bit++;
+    }
+  }
+  // un-interleave the blocks, fix each one
+  const nB = BLOCKS[ecl][ver], eccLen = ECC_PER_BLOCK[ecl][ver];
+  const nShort = nB - raw % nB, shortLen = Math.floor(raw / nB);
+  const blocks = Array.from({ length: nB }, () => new Array(shortLen + 1).fill(0));
+  let k = 0;
+  for (let i = 0; i <= shortLen; i++) for (let j = 0; j < nB; j++) { if (i === shortLen - eccLen && j < nShort) continue; if (k < raw) blocks[j][i] = cw[k++]; }
+  const data = [];
+  for (let j = 0; j < nB; j++) {
+    const dl = shortLen - eccLen + (j >= nShort ? 1 : 0);
+    const b = blocks[j], block = j >= nShort ? b.slice(0, shortLen + 1) : b.slice(0, dl).concat(b.slice(dl + 1, shortLen + 1));
+    const fixed = rsFix(block, eccLen); if (!fixed) return null;
+    data.push(...fixed.slice(0, dl));
+  }
+  return readBits(data, ver);
+}
+const ALNUM = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
+function readBits(data, ver) {
+  let p = 0;
+  const total = data.length * 8;
+  const get = n => { let v = 0; for (let i = 0; i < n; i++, p++) v = (v << 1) | (p < total ? (data[p >>> 3] >>> (7 - (p & 7))) & 1 : 0); return v; };
+  const grp = ver < 10 ? 0 : ver < 27 ? 1 : 2;
+  const bytes = []; let text = '';
+  const flush = () => { if (bytes.length) { try { text += new TextDecoder('utf-8').decode(new Uint8Array(bytes)); } catch { text += String.fromCharCode(...bytes); } bytes.length = 0; } };
+  while (p + 4 <= total) {
+    const mode = get(4);
+    if (mode === 0) break;
+    if (mode === 4) { const n = get([8, 16, 16][grp]); for (let i = 0; i < n; i++) bytes.push(get(8)); }
+    else if (mode === 1) { flush(); let n = get([10, 12, 14][grp]); while (n >= 3) { text += String(get(10)).padStart(3, '0'); n -= 3; } if (n === 2) text += String(get(7)).padStart(2, '0'); else if (n === 1) text += String(get(4)); }
+    else if (mode === 2) { flush(); let n = get([9, 11, 13][grp]); while (n >= 2) { const v = get(11); text += ALNUM[Math.floor(v / 45)] + ALNUM[v % 45]; n -= 2; } if (n) text += ALNUM[get(6)]; }
+    else if (mode === 7) { const a = get(8); if ((a & 0xC0) === 0x80) get(8); else if ((a & 0xE0) === 0xC0) get(16); }
+    else if (mode === 8) { flush(); const n = get([8, 10, 12][grp]); p += n * 13; }
+    else if (mode === 3 || mode === 5) { get(mode === 3 ? 16 : 8); }
+    else return null;
+  }
+  flush();
+  return text;
+}
+
+// ---------- finding the code in a picture ----------
+// gray: Uint8Array (w*h) of brightness. Dark pixels are found with a local threshold (copes with shadows / glare).
+function binarize(gray, w, h) {
+  const B = 8, bw = Math.ceil(w / B), bh = Math.ceil(h / B), bp = new Float32Array(bw * bh);
+  for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++) {
+    let sum = 0, mn = 255, mx = 0, c = 0;
+    for (let y = by * B; y < Math.min(h, by * B + B); y++) for (let x = bx * B; x < Math.min(w, bx * B + B); x++) { const v = gray[y * w + x]; sum += v; if (v < mn) mn = v; if (v > mx) mx = v; c++; }
+    let avg = sum / c;
+    if (mx - mn <= 24) {
+      avg = mn / 2;
+      if (by > 0 && bx > 0) { const nb = (bp[(by - 1) * bw + bx] + 2 * bp[by * bw + bx - 1] + bp[(by - 1) * bw + bx - 1]) / 4; if (mn < nb) avg = nb; }
+    }
+    bp[by * bw + bx] = avg;
+  }
+  const out = new Uint8Array(w * h);
+  for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++) {
+    let s = 0, c = 0;
+    for (let y = Math.max(0, by - 2); y <= Math.min(bh - 1, by + 2); y++) for (let x = Math.max(0, bx - 2); x <= Math.min(bw - 1, bx + 2); x++) { s += bp[y * bw + x]; c++; }
+    const t = s / c;
+    for (let y = by * B; y < Math.min(h, by * B + B); y++) for (let x = bx * B; x < Math.min(w, bx * B + B); x++) out[y * w + x] = gray[y * w + x] <= t ? 1 : 0;
+  }
+  return out;
+}
+// 1:1:3:1:1 (dark light dark light dark)
+function finderRatio(s) {
+  const tot = s[0] + s[1] + s[2] + s[3] + s[4]; if (tot < 7) return 0;
+  const m = tot / 7, v = m / 1.6;
+  return Math.abs(m - s[0]) < v && Math.abs(m - s[1]) < v && Math.abs(3 * m - s[2]) < 3 * v && Math.abs(m - s[3]) < v && Math.abs(m - s[4]) < v ? m : 0;
+}
+// Count the 5 runs through (cx, cy) along a direction; returns [centre offset, total] or null
+function crossCheck(img, w, h, cx, cy, dx, dy, maxCount) {
+  const at = (k) => { const x = Math.round(cx + dx * k), y = Math.round(cy + dy * k); return x < 0 || y < 0 || x >= w || y >= h ? -1 : img[y * w + x]; };
+  const s = [0, 0, 0, 0, 0];
+  let k = 0;
+  while (at(k) === 1) { s[2]++; k--; } if (at(k) < 0) return null;
+  while (at(k) === 0 && s[1] <= maxCount) { s[1]++; k--; } if (at(k) < 0 || s[1] > maxCount) return null;
+  while (at(k) === 1 && s[0] <= maxCount) { s[0]++; k--; } if (s[0] > maxCount) return null;
+  const startK = k + 1;
+  k = 1;
+  while (at(k) === 1) { s[2]++; k++; } if (at(k) < 0) return null;
+  while (at(k) === 0 && s[3] <= maxCount) { s[3]++; k++; } if (at(k) < 0 || s[3] > maxCount) return null;
+  while (at(k) === 1 && s[4] <= maxCount) { s[4]++; k++; } if (s[4] > maxCount) return null;
+  if (!finderRatio(s)) return null;
+  const tot = s.reduce((a, b) => a + b, 0);
+  return [startK + s[0] + s[1] + s[2] / 2 - 0.5, tot];
+}
+// Runs of dark / light along one row; every dark-light-dark-light-dark group is offered to cb
+function scanRow(img, w, y, cb) {
+  let runs = [], cur = img[y * w], len = 0;
+  for (let x = 0; x < w; x++) { const d = img[y * w + x]; if (d === cur) len++; else { runs.push([cur, len, x]); cur = d; len = 1; } }
+  runs.push([cur, len, w]);
+  for (let i = 0; i + 4 < runs.length; i++) if (runs[i][0] === 1) cb([runs[i][1], runs[i + 1][1], runs[i + 2][1], runs[i + 3][1], runs[i + 4][1]], runs[i + 4][2]);
+}
+function findFinders2(img, w, h) {
+  const found = [];
+  const step = Math.max(1, Math.floor(h / 500));
+  for (let y = 0; y < h; y += step) scanRow(img, w, y, (s, end) => {
+    if (!finderRatio(s)) return;
+    const cx = end - s[4] - s[3] - s[2] / 2;
+    const v = crossCheck(img, w, h, cx, y, 0, 1, s[2] * 2); if (!v) return;
+    const cy = y + v[0];
+    const hz = crossCheck(img, w, h, cx, cy, 1, 0, s[2] * 2); if (!hz) return;
+    const ccx = cx + hz[0];
+    const v2 = crossCheck(img, w, h, ccx, cy, 0, 1, s[2] * 2); if (!v2) return;
+    const ccy = cy + v2[0], ms = (v2[1] + hz[1]) / 14;
+    const f = found.find(q => Math.abs(q.x - ccx) <= ms * 2.5 && Math.abs(q.y - ccy) <= ms * 2.5 && Math.abs(q.ms - ms) <= Math.max(1.2, ms * 0.6));
+    if (f) { f.x = (f.x * f.n + ccx) / (f.n + 1); f.y = (f.y * f.n + ccy) / (f.n + 1); f.ms = (f.ms * f.n + ms) / (f.n + 1); f.n++; }
+    else found.push({ x: ccx, y: ccy, ms, n: 1 });
+  });
+  return found.sort((a, b) => b.n - a.n);
+}
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+// The three finder patterns that look most like the corners of one square code
+function pickCorners(fs) {
+  const c = fs.slice(0, 12), out = [];
+  for (let i = 0; i < c.length; i++) for (let j = i + 1; j < c.length; j++) for (let k = j + 1; k < c.length; k++) {
+    const p = [c[i], c[j], c[k]];
+    const ms = p.map(q => q.ms), mmin = Math.min(...ms), mmax = Math.max(...ms);
+    if (mmax / mmin > 1.6) continue;
+    const d = [dist(p[1], p[2]), dist(p[0], p[2]), dist(p[0], p[1])]; // side opposite each point
+    const hi = d.indexOf(Math.max(...d)), tl = p[hi], o = p.filter((_, n) => n !== hi);
+    const a = dist(tl, o[0]), b = dist(tl, o[1]), hyp = d[hi];
+    if (Math.max(a, b) / Math.min(a, b) > 1.8) continue;
+    const right = Math.abs(a * a + b * b - hyp * hyp) / (hyp * hyp);
+    if (right > 0.35) continue;
+    let tr = o[0], bl = o[1];
+    if ((tr.x - tl.x) * (bl.y - tl.y) - (tr.y - tl.y) * (bl.x - tl.x) < 0) [tr, bl] = [bl, tr];
+    out.push({ tl, tr, bl, ms: (tl.ms + tr.ms + bl.ms) / 3, score: right + Math.abs(a - b) / Math.max(a, b) + (mmax / mmin - 1) - 0.02 * (tl.n + tr.n + bl.n) });
+  }
+  return out.sort((x, y) => x.score - y.score).slice(0, 4);
+}
+// Perspective transform (unit square ↔ quadrilateral), as in the QR spec's reference decoders
+function sq2quad(x0, y0, x1, y1, x2, y2, x3, y3) {
+  const dx3 = x0 - x1 + x2 - x3, dy3 = y0 - y1 + y2 - y3;
+  if (Math.abs(dx3) < 1e-9 && Math.abs(dy3) < 1e-9) return [x1 - x0, y1 - y0, 0, x2 - x1, y2 - y1, 0, x0, y0, 1];
+  const dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2, den = dx1 * dy2 - dx2 * dy1;
+  const a13 = (dx3 * dy2 - dx2 * dy3) / den, a23 = (dx1 * dy3 - dx3 * dy1) / den;
+  return [x1 - x0 + a13 * x1, y1 - y0 + a13 * y1, a13, x3 - x0 + a23 * x3, y3 - y0 + a23 * y3, a23, x0, y0, 1];
+}
+function adj([a11, a12, a13, a21, a22, a23, a31, a32, a33]) {
+  return [a22 * a33 - a23 * a32, a13 * a32 - a12 * a33, a12 * a23 - a13 * a22, a23 * a31 - a21 * a33, a11 * a33 - a13 * a31, a13 * a21 - a11 * a23, a21 * a32 - a22 * a31, a12 * a31 - a11 * a32, a11 * a22 - a12 * a21];
+}
+function mul(a, b) {
+  return [a[0] * b[0] + a[3] * b[1] + a[6] * b[2], a[1] * b[0] + a[4] * b[1] + a[7] * b[2], a[2] * b[0] + a[5] * b[1] + a[8] * b[2],
+    a[0] * b[3] + a[3] * b[4] + a[6] * b[5], a[1] * b[3] + a[4] * b[4] + a[7] * b[5], a[2] * b[3] + a[5] * b[4] + a[8] * b[5],
+    a[0] * b[6] + a[3] * b[7] + a[6] * b[8], a[1] * b[6] + a[4] * b[7] + a[7] * b[8], a[2] * b[6] + a[5] * b[7] + a[8] * b[8]];
+}
+function quad2quad(src, dst) { return mul(sq2quad(...dst), adj(sq2quad(...src))); }
+const apply = (t, x, y) => { const d = t[2] * x + t[5] * y + t[8]; return [(t[0] * x + t[3] * y + t[6]) / d, (t[1] * x + t[4] * y + t[7]) / d]; };
+// Small alignment pattern (light-dark-light 1:1:1 across its middle) near where it should be
+function findAlign(img, w, h, ex, ey, ms) {
+  const r = Math.max(4, ms * 5), x0 = Math.max(0, Math.floor(ex - r)), x1 = Math.min(w - 1, Math.ceil(ex + r)), y0 = Math.max(0, Math.floor(ey - r)), y1 = Math.min(h - 1, Math.ceil(ey + r));
+  let best = null;
+  const ok = (a, b, c) => { const m = (a + b + c) / 3; return Math.abs(a - ms) < ms * 0.7 && Math.abs(b - ms) < ms * 0.7 && Math.abs(c - ms) < ms * 0.7 && m > 0; };
+  for (let y = y0; y <= y1; y++) {
+    const runs = []; let cur = img[y * w + x0], len = 0;
+    for (let x = x0; x <= x1; x++) { const d = img[y * w + x]; if (d === cur) len++; else { runs.push([cur, len, x]); cur = d; len = 1; } }
+    runs.push([cur, len, x1 + 1]);
+    for (let i = 1; i + 1 < runs.length; i++) {
+      if (runs[i][0] !== 1 || runs[i - 1][0] !== 0 || runs[i + 1][0] !== 0 || !ok(runs[i - 1][1], runs[i][1], runs[i + 1][1])) continue;
+      const cx = runs[i][2] - runs[i][1] / 2 - 0.5;
+      // vertical check
+      let up = 0, dn = 0, k = 0; const col = Math.round(cx);
+      const at = yy => (yy < 0 || yy >= h ? -1 : img[yy * w + col]);
+      let yy = y; while (at(yy) === 1) { up++; yy--; } let lu = 0; while (at(yy) === 0 && lu < ms * 2) { lu++; yy--; }
+      yy = y + 1; while (at(yy) === 1) { dn++; yy++; } let ld = 0; while (at(yy) === 0 && ld < ms * 2) { ld++; yy++; }
+      if (!ok(lu, up + dn, ld)) continue;
+      const cy = y - up + (up + dn) / 2 + 0.5;
+      const dd = Math.hypot(cx - ex, cy - ey);
+      if (!best || dd < best.d) best = { x: cx, y: cy, d: dd };
+      k++;
+    }
+  }
+  return best;
+}
+function sampleGrid(img, w, h, t, dim) {
+  const M = [];
+  for (let y = 0; y < dim; y++) {
+    const row = [];
+    for (let x = 0; x < dim; x++) {
+      const [px, py] = apply(t, x + 0.5, y + 0.5);
+      const ix = Math.round(px), iy = Math.round(py);
+      if (ix < 0 || iy < 0 || ix >= w || iy >= h) return null;
+      row.push(img[iy * w + ix] === 1);
+    }
+    M.push(row);
+  }
+  return M;
+}
+const transpose = M => M[0].map((_, x) => M.map(r => r[x]));
+// Module size measured across a finder pattern in the direction of another one (right for rotated codes,
+// where straight across the picture the pattern looks √2 wider)
+function msAlong(img, w, h, a, b, fallback) {
+  const L = dist(a, b) || 1, dx = (b.x - a.x) / L, dy = (b.y - a.y) / L;
+  const r = crossCheck(img, w, h, a.x, a.y, dx, dy, fallback * 6);
+  return r ? r[1] / 7 : fallback;
+}
+function tryCorners(img, w, h, { tl, tr, bl, ms }) {
+  const mT = (msAlong(img, w, h, tl, tr, ms) + msAlong(img, w, h, tr, tl, ms)) / 2;
+  const mL = (msAlong(img, w, h, tl, bl, ms) + msAlong(img, w, h, bl, tl, ms)) / 2;
+  ms = (mT + mL) / 2;
+  const est = Math.round((dist(tl, tr) / mT + dist(tl, bl) / mL) / 2) + 7;
+  const dims = [];
+  const base = est % 4 === 1 ? est : est % 4 === 0 ? est + 1 : est % 4 === 2 ? est - 1 : est - 2;
+  for (const d of [base, base + 4, base - 4, base + 8, base - 8]) if (d >= 21 && d <= 177 && !dims.includes(d)) dims.push(d);
+  for (const dim of dims) {
+    const ver = (dim - 17) / 4;
+    let br = { x: tr.x + bl.x - tl.x, y: tr.y + bl.y - tl.y }, brMod = dim - 3.5;
+    if (ver >= 2) {
+      const f = (dim - 10) / (dim - 7);
+      const ex = tl.x + f * (tr.x - tl.x) + f * (bl.x - tl.x), ey = tl.y + f * (tr.y - tl.y) + f * (bl.y - tl.y);
+      // (a tilted phone moves it: look close first, then further out)
+      const al = findAlign(img, w, h, ex, ey, ms) || findAlign(img, w, h, ex, ey, ms * 2.2);
+      br = al || { x: ex, y: ey }; brMod = dim - 6.5;
+    }
+    for (const b of br === null ? [] : [br, ...(ver >= 2 ? [{ x: tr.x + bl.x - tl.x, y: tr.y + bl.y - tl.y, m: dim - 3.5 }] : [])]) {
+      const bm = b.m || brMod;
+      const t = quad2quad([3.5, 3.5, dim - 3.5, 3.5, bm, bm, 3.5, dim - 3.5], [tl.x, tl.y, tr.x, tr.y, b.x, b.y, bl.x, bl.y]);
+      const M = sampleGrid(img, w, h, t, dim);
+      if (!M) continue;
+      const txt = decodeMatrix(M) ?? decodeMatrix(transpose(M));
+      if (txt !== null) return txt;
+    }
+  }
+  return null;
+}
+// rgba: ImageData-like {data, width, height} (or gray: Uint8Array with width/height). Returns the text or null.
+function readQR(imgData) {
+  const { width: w, height: h } = imgData;
+  let gray = imgData.gray;
+  if (!gray) {
+    const d = imgData.data; gray = new Uint8Array(w * h);
+    for (let i = 0, j = 0; j < gray.length; i += 4, j++) gray[j] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+  }
+  // a light 3×3 blur first: camera noise otherwise breaks up the patterns
+  const soft = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let s = 0, c = 0;
+    for (let yy = Math.max(0, y - 1); yy <= Math.min(h - 1, y + 1); yy++) for (let xx = Math.max(0, x - 1); xx <= Math.min(w - 1, x + 1); xx++) { s += gray[yy * w + xx]; c++; }
+    soft[y * w + x] = s / c;
+  }
+  for (const [src, invert] of [[soft, false], [gray, false], [soft, true]]) {
+    let img = binarize(src, w, h);
+    if (invert) for (let i = 0; i < img.length; i++) img[i] ^= 1;
+    const fs = findFinders2(img, w, h);
+    if (fs.length < 3) continue;
+    for (const c of pickCorners(fs)) { const t = tryCorners(img, w, h, c); if (t !== null) return t; }
+  }
+  return null;
+}
+
+return { qrMatrix, qrSVG, rsFix, decodeMatrix, readQR };
+})();
 // ---------- app.js ----------
 const __m_app = (() => {
 // BAZINGA — app shell, router and views
 const { db, kv } = __m_db;
 const { $, $$, esc, on, emit, toast, debounce, fmtTime, fmtDur, imageToDataURL, mainArtist, norm, trackKey, albumKey, yearOf, packToString, unpackString, sleep, downloadBlob, uid, displayTitle, genreOf } = __m_util;
-const { icon, cover, trackRow, card, modal, promptText, confirmBox, menu, applyFilters, filterBar, empty, likedCover, loader, sized, toastUndo } = __m_ui;
+const { icon, cover, trackRow, card, modal, promptText, confirmBox, menu, applyFilters, setPopularity, filterBar, empty, likedCover, loader, sized, toastUndo, THEMES, applyTheme, currentTheme, logoSrc } = __m_ui;
 const { initVoice, openVoice, canListen, voiceOptions, setVoicePrefs, previewVoice, setWake, wakeSupported } = __m_voice;
 const store = __m_store;
 const { lib } = __m_store;
 const meta = __m_meta;
 const yt = __m_youtube;
 const ya = __m_ytaccount;
-const cloud = __m_cloud;
 const sync = __m_sync;
 const sp = __m_spotify;
 const imp = __m_importers;
@@ -3663,211 +5845,309 @@ const player = __m_player;
 const { P } = __m_player;
 const backup = __m_backup;
 const { LEGAL_HTML, TERMS_VERSION } = __m_legal;
+const { qrSVG, readQR } = __m_qr;
+const { packShare, unpackShare, findShareRef } = __m_share;
 
 const view = () => $('#view');
 const lists = new Map();      // listKey -> [trackIds] for "play from here"
 const sections = new Map();   // sectionKey -> {tracks, opts}
 const fstate = {};            // sectionKey -> filter state
 let settings = { country: 'US', ytKey: '', customInstance: '', enrich: true, geniusToken: '', googleClientId: '', autoplay: 'liked', voiceName: '', wake: false };
-const APP_VERSION = 'v1.1';
+const APP_VERSION = 'v1.9.2-free'; // shown at the bottom of Settings — bump with each release
 const APP_TAGLINE = 'Music Made For You';
-const BMC_URL = 'https://buymeacoffee.com/bazinga.app';
 let profile = null;
 let routeToken = 0;
 
 // ================= BOOT =================
 async function boot() {
   window.__bzStarted = true;
+  setTimeout(() => hideSplash(true), 12000); // never leave the splash up if something below goes wrong
   if (location.protocol === 'file:') setTimeout(() => toast('Opened from a file: library & offline files work, but YouTube playback, Spotify and sharing need the GitHub Pages link.', 'err'), 1500);
-  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => { });
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').then(r => r.update().catch(() => { })).catch(() => { });
+  checkForUpdate(true);
   settings = { ...settings, ...(await kv.get('settings', {})) };
   applySettings();
   yt.startInstances(); // warm up the YouTube server list in the background
   ya.restoreSession();
-  const cfg = window.BAZINGA_CONFIG || {};
-  cloud.configure(cfg.supabaseUrl, cfg.supabaseAnonKey);
-  await cloud.restore();
-  let authResult = null;
-  try { authResult = await cloud.handleRedirect(); } catch (e) { setTimeout(() => toast(e.message, 'err'), 300); }
+  const launchHref = location.href;
+  const joinReq = readJoinLink();
+  const sharedIn = readShareTarget();
+  // The Home Screen app is already open and a BAZINGA! link was tapped / shared to it: open it right here
+  try { if ('launchQueue' in window) launchQueue.setConsumer(lp => { try { if (!lp.targetURL || lp.targetURL === launchHref) return; const u = new URL(lp.targetURL); const got = readShareTarget(u); if (got?.ref) location.hash = `#/${got.ref.kind}/${got.ref.data}`; else if (got?.text) { if (profile) addFromLinkDialog(got.text); } else if (u.hash && u.hash !== location.hash) location.hash = u.hash; } catch { } }); } catch { }
   try { if (await sp.handleRedirect()) { toast('Spotify connected ✓'); location.hash = '#/import'; } }
   catch (e) { toast(e.message, 'err'); }
   await store.load();
+  for (const t of (await kv.get('mixTracks')) || []) store.remember(t); // songs of the last BAZINGA! mix (queue only)
+  await retireAutoMix();
   profile = await kv.get('profile');
-  if (!profile && cloud.signedIn()) profile = await profileFromAccount();
   await player.restore();
   player.setEndHook(queueEnded);
   (window.requestIdleCallback || (f => setTimeout(f, 1200)))(() => player.warmup());
   backup.startAuto();
   wireGlobal();
-  on('account', () => { if (profile) renderProfileChip(); });
+  wireLock();
   on('sync', () => { renderProfileChip(); const el = $('#sync-line'); if (el) el.innerHTML = syncLine(); });
+  on('sync-removed', d => { toast(d?.byDevice ? 'This device was removed from sync on another device. Your music stays here.' : 'Sync was turned off on another device. Your music stays here.'); if (location.hash.startsWith('#/settings')) rerender(); });
+  on('synced-in', () => { if (location.hash.startsWith('#/settings') && !$('.modal-wrap')) rerender(); });
   on('profile-changed', p => { profile = p; renderProfileChip(); });
-  if (!profile) {
-    onboarding();
-    if (authResult?.kind === 'verified') { toast('Email verified ✓ — log in to continue', 'ok'); openAuth('login'); }
-    return;
-  }
+  // Settings that arrived from another synced device
+  on('settings-synced', s => { settings = { ...settings, ...s }; applySettings(); setVoicePrefs({ name: settings.voiceName || '' }); applyLockSetting(); if (location.hash.startsWith('#/settings') && !$('.modal-wrap') && !isTyping()) rerender(); });
+  on('kv-synced', () => { ya.restoreSession(); });
+  if (!profile) { welcome(joinReq); return; }
+  await sync.restore();
   await showApp();
-  afterSignIn(authResult?.kind);
+  if (joinReq) joinFlow(joinReq);
+  if (sharedIn?.text) setTimeout(() => addFromLinkDialog(sharedIn.text), 600);
+}
+// Something shared TO the installed app from another app's share sheet (Android: BAZINGA! appears in the
+// share menu) arrives as ?share_url=…&share_text=…: a BAZINGA! link opens straight away; anything else
+// (e.g. a YouTube playlist) is offered in "Add from a link".
+function readShareTarget(u = location) {
+  const q = new URLSearchParams(u.search || '');
+  const text = [q.get('share_url'), q.get('share_text'), q.get('share_title')].filter(Boolean).join(' ').trim();
+  if (!text) return null;
+  if (u === location) history.replaceState(null, '', location.pathname + (location.hash || '#/home'));
+  const ref = findShareRef(text);
+  if (ref && (ref.kind === 's' || ref.kind === 'r')) { if (u === location) history.replaceState(null, '', `${location.pathname}#/${ref.kind}/${ref.data}`); return { ref }; }
+  return { text };
 }
 
-// ---------- accounts ----------
-async function profileFromAccount() {
-  const u = cloud.user(); if (!u) return null;
-  let cp = null; try { cp = await cloud.getProfile(); } catch { }
-  const md = u.user_metadata || {};
-  let termsOk = null; try { termsOk = localStorage.getItem('bz_terms_ok'); } catch { }
-  const p = {
-    username: (cp?.username || md.username || md.full_name || md.name || md.user_name || (u.email || 'listener').split('@')[0]).slice(0, 30),
-    picture: cp?.avatar || md.avatar_url || md.picture || '',
-    createdAt: Date.now(), updatedAt: cp?.updated_at ? Date.parse(cp.updated_at) : 0,
-    termsAccepted: termsOk === TERMS_VERSION || cp?.terms_version === TERMS_VERSION ? TERMS_VERSION : (cp?.terms_version || null),
-    termsAcceptedAt: termsOk ? new Date().toISOString() : null
+// ---------- Splash screen: fades out once the first screen is ready (shown at least ~1 s) ----------
+// Stays up briefly (at least ~0.9 s from launch — quick to get into), and until the app underneath
+// is completely ready — its stylesheet loaded and fonts in — so it never jumps into a half-drawn screen.
+function hideSplash(force = false) {
+  const sp = $('#splash'); if (!sp || sp.classList.contains('out') || sp._leaving) return;
+  sp._leaving = true;
+  const cssReady = () => window.__bzCss || [...document.styleSheets].some(x => /css\/app\.css/.test(x.href || '') && x.media.mediaText !== 'print');
+  const go = () => { sp.classList.add('out'); setTimeout(() => sp.remove(), 420); };
+  const wait = async () => {
+    const t0 = Date.now();
+    while (!force && !cssReady() && Date.now() - t0 < 8000) await sleep(50);
+    try { await Promise.race([document.fonts?.ready, sleep(450)]); } catch { }
+    await sleep(Math.max(0, 900 - performance.now()));
+    requestAnimationFrame(() => requestAnimationFrame(go)); // after the app has painted underneath
   };
-  await kv.set('profile', p);
-  return p;
+  wait();
 }
-async function afterSignIn(kind) {
-  if (kind === 'recovery') { await setNewPassword(); }
-  if (kind === 'verified') { toast('Email verified ✓ — log in to continue', 'ok'); if (!cloud.signedIn()) openAuth('login'); }
-  if (!cloud.signedIn()) return;
-  // Whose music is on this device?
-  const owner = await sync.ownerOf(), uid = cloud.user().id;
-  if (owner !== uid) {
-    const hasLocal = store.saved().length || lib.playlists.size || lib.albums.size;
-    let mode = 'merge';
-    if (hasLocal) {
-      mode = await modal(`<h3>${icon('cloud')} Sync this device</h3>
-        <p class="muted">${owner ? 'This device has music from a different BAZINGA! account.' : 'You already have music on this device.'} What should happen to it?</p>
-        <div class="pick-list">
-          <button class="pick wrap" data-resolve="merge">${cover('', '+', 'sm')}<span><b>Add it to my account</b><small>Combine this device's music with your account (recommended)</small></span></button>
-          <button class="pick wrap" data-resolve="replace">${cover('', '↺', 'sm')}<span><b>Use only my account's music</b><small>Replace what's on this device with your synced library</small></span></button>
-        </div>`, { locked: true }) || 'merge';
-    }
-    // A brand-new account created from guest mode keeps the name/picture chosen on this device
-    if (!owner && hasLocal && mode === 'merge') {
-      try { const cp = await cloud.getProfile(); if (!cp || !(cp.library_rev > 0)) { profile.updatedAt = Date.now(); await kv.set('profile', profile); } } catch { }
-    }
-    await sync.claim(mode);
-  }
-  if (kind === 'signin') toast(`Signed in as ${cloud.user().email || profile.username} — syncing your music`, 'ok');
-  sync.start();
+
+// ---------- Always run the newest version ----------
+// Every time BAZINGA! is opened (or comes back to the screen) it asks the site which version is
+// live (version.json, written by build.py). If you've pushed an update to GitHub, it reloads into it
+// straight away — or, if music is playing, at the next pause or the next time the app is opened.
+const RUNNING_VERSION = (() => {
+  const v = el => (el?.match(/[?&]v=([0-9a-f]+)/) || [])[1] || '';
+  const js = v([...document.scripts].find(x => /js\/bazinga\.js\?v=/.test(x.src))?.src);
+  const css = v([...document.querySelectorAll('link[rel=stylesheet]')].find(x => /css\/app\.css\?v=/.test(x.href))?.href);
+  return js && css ? js + '.' + css : '';
+})();
+let updateReady = '', lastUpdateCheck = 0;
+async function checkForUpdate(atLaunch = false) {
+  if (!RUNNING_VERSION || !location.protocol.startsWith('http') || !navigator.onLine) return;
+  if (!atLaunch && Date.now() - lastUpdateCheck < 60e3) return;
+  lastUpdateCheck = Date.now();
+  try {
+    const r = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) return;
+    const live = (await r.json())?.v;
+    if (!live || live === RUNNING_VERSION) { try { sessionStorage.removeItem('bz_upd'); } catch { } return; }
+    updateReady = live;
+    applyUpdate(atLaunch);
+  } catch { }
+}
+async function applyUpdate(atLaunch) {
+  if (!updateReady) return;
+  const busy = player.isOn?.() && !atLaunch;
+  if (busy) return; // don't cut the music off — happens at the next pause or launch
+  let tried = null; try { tried = sessionStorage.getItem('bz_upd'); } catch { }
+  if (tried === updateReady + ':done') { updateReady = ''; return; } // already tried twice — give up quietly until the next launch
+  if (tried === updateReady) {
+    // A normal reload didn't pick it up: clear the app's saved files (never your music) and try once more
+    try { for (const k of await caches.keys()) if (k !== 'bazinga-img') await caches.delete(k); } catch { }
+    try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.update(); } catch { }
+    try { sessionStorage.setItem('bz_upd', updateReady + ':done'); } catch { }
+  } else { try { sessionStorage.setItem('bz_upd', updateReady); } catch { } }
+  try { saveSpot(); } catch { }
+  // the app opens from its saved copy, so have the service worker save the new page first (max ~3 s)
+  try {
+    const ctl = navigator.serviceWorker?.controller;
+    if (ctl) await new Promise(res => { const ch = new MessageChannel(); ch.port1.onmessage = res; ctl.postMessage({ refreshShell: true }, [ch.port2]); setTimeout(res, 3000); });
+  } catch { }
+  location.reload();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { if (updateReady && !player.isOn()) applyUpdate(false); else checkForUpdate(); } });
+on('player', () => { if (updateReady && !player.isOn()) setTimeout(() => { if (!player.isOn()) applyUpdate(false); }, 1500); });
+
+// ---------- Sync your devices (no login: QR code, link or short code) ----------
+// Links look like  …/#/link/<sync key>  (QR code / copy link)  or  …/#/c/<8-letter code>  (short link)
+function readJoinLink() {
+  const m = location.hash.match(/^#\/(link|c)\/([A-Za-z0-9_-]+)/);
+  if (!m) return null;
+  history.replaceState(null, '', location.pathname + location.search + '#/home');
+  return m[1] === 'link' ? { secret: m[2] } : { code: m[2] };
 }
 function syncLine() {
   const S = sync.state();
-  if (!cloud.signedIn()) return '';
+  if (!sync.linked()) return '';
   const ago = S.lastSync ? Math.max(0, Math.round((Date.now() - S.lastSync) / 60e3)) : null;
-  return S.status === 'syncing' ? `<span class="sync-st busy">${icon('cloud')} Syncing…</span>`
+  return S.status === 'paused' ? `<span class="sync-st">${icon('pause')} Syncing is paused on this device</span>`
+    : S.status === 'syncing' ? `<span class="sync-st busy">${icon('cloud')} Syncing…</span>`
     : S.status === 'error' ? `<span class="sync-st err">${icon('cloudOff')} ${esc(S.error || 'Sync failed')} — will retry</span>`
     : S.status === 'offline' ? `<span class="sync-st">${icon('cloudOff')} Offline — will sync when you're back online</span>`
     : `<span class="sync-st ok">${icon('check')} Synced${ago === null ? '' : ago < 1 ? ' just now' : ` ${ago} min ago`}</span>`;
 }
-const providerOf = u => (u?.app_metadata?.provider || 'email');
-const PROVIDER_NAME = { google: 'Google', discord: 'Discord', email: 'email & password' };
-
-function startProvider(provider) {
-  try { localStorage.setItem('bz_terms_ok', TERMS_VERSION); } catch { }
-  cloud.signInWithProvider(provider).catch(e => toast(e.message, 'err'));
-}
-const brandBtn = (p, label) => `<button type="button" class="btn sso sso-${p}" data-act="sso" data-p="${p}">${p === 'google' ? icon('google') : p === 'discord' ? icon('discord') : icon('mail')}<span>${label}</span></button>`;
-const ssoButtons = () => `${brandBtn('google', 'Continue with Google')}${brandBtn('discord', 'Continue with Discord')}${brandBtn('email', 'Continue with email')}`;
-
-// Email + password: log in, sign up (with verification), forgot password
-async function openAuth(mode = 'login') {
-  let cooldown = 0;
-  const html = m => `<div class="auth">
-    <div class="auth-tabs"><button class="${m === 'login' ? 'on' : ''}" data-mode="login">Log in</button><button class="${m === 'signup' ? 'on' : ''}" data-mode="signup">Create account</button></div>
-    ${m === 'forgot' ? `<h3>Reset your password</h3><p class="muted tiny">We'll email you a link to choose a new password.</p>
-      <form data-form="forgot"><label class="fld"><span>Email</span><input name="email" type="email" required autocomplete="email"></label>
-      <button class="btn primary big">Send reset link</button><button type="button" class="btn ghost block" data-mode="login">Back to log in</button></form>`
-    : m === 'sent' ? `<div class="auth-sent">${icon('mail')}<h3>Check your inbox</h3><p class="muted">We sent a verification link to <b class="sent-to"></b>. Open it on this device to finish signing up. (Check spam too.)</p>
-      <button class="btn block" data-resend>Resend email</button><button class="btn ghost block" data-mode="login">I've verified — log in</button></div>`
-    : `<form data-form="${m}">
-      ${m === 'signup' ? `<label class="fld"><span>Username</span><input name="username" required maxlength="30" value="${esc(profile?.username || '')}" autocomplete="nickname"></label>` : ''}
-      <label class="fld"><span>Email</span><input name="email" type="email" required autocomplete="email"></label>
-      <label class="fld"><span>Password</span><span class="pw"><input name="password" type="password" required minlength="8" autocomplete="${m === 'signup' ? 'new-password' : 'current-password'}"><button type="button" class="ib sm" data-pw aria-label="Show password">${icon('eye')}</button></span></label>
-      ${m === 'signup' ? '<p class="tiny muted">At least 8 characters. We\'ll send you an email to verify your address.</p>' : '<button type="button" class="lnk tiny forgot" data-mode="forgot">Forgot password?</button>'}
-      <p class="err-text auth-err" hidden></p>
-      <button class="btn primary big">${m === 'signup' ? 'Create account' : 'Log in'}</button>
-      </form>
-      <div class="or"><span>or</span></div>
-      <div class="sso-row">${brandBtn('google', 'Google')}${brandBtn('discord', 'Discord')}</div>`}
-  </div>`;
-  await modal(`<div class="auth-wrap">${html(mode)}</div>`, {
-    ownForms: true,
+// A popup that shows how a sync is going (step + progress bar), with Cancel.
+// Tapping outside or × just hides it — the sync carries on in the background.
+async function withSyncProgress(title, task) {
+  let box = null, closeIt = null;
+  const set = (label, pct) => {
+    if (!box) return;
+    if (label) box.querySelector('.sp-step').textContent = label;
+    if (pct != null) box.querySelector('.sp-bar i').style.width = Math.max(4, Math.min(100, pct)) + '%';
+  };
+  modal(`<div class="sync-prog"><div class="sp-orb">${icon('cloud')}</div><h3>${esc(title)}</h3>
+      <p class="muted sp-step">Starting…</p><div class="sp-bar" role="progressbar"><i></i></div>
+      <div class="modal-actions center"><button type="button" class="btn ghost" data-sp-cancel>Cancel</button></div>
+      <p class="tiny muted">You can close this — syncing carries on in the background.</p></div>`, {
     onMount: (m, close) => {
-      const wrap = m.querySelector('.auth-wrap');
-      let sentTo = '';
-      const show = md => { wrap.innerHTML = html(md); if (md === 'sent') wrap.querySelector('.sent-to').textContent = sentTo; wire(); wrap.querySelector('input')?.focus(); };
-      const fail = (f, msg, extra = '') => { const e = f.querySelector('.auth-err'); if (e) { e.hidden = false; e.innerHTML = esc(msg) + extra; } };
-      const wire = () => {
-        wrap.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => show(b.dataset.mode));
-        wrap.querySelectorAll('[data-act="sso"]').forEach(b => b.onclick = e => { e.stopPropagation(); startProvider(b.dataset.p); });
-        wrap.querySelectorAll('[data-pw]').forEach(b => b.onclick = () => { const i = b.previousElementSibling; i.type = i.type === 'password' ? 'text' : 'password'; });
-        const rs = wrap.querySelector('[data-resend]');
-        if (rs) rs.onclick = async () => {
-          if (Date.now() < cooldown) return toast('Please wait a minute before resending', 'err');
-          try { await cloud.resendVerification(sentTo); cooldown = Date.now() + 60e3; toast('Verification email sent again ✓', 'ok'); } catch (e) { toast(e.message, 'err'); }
-        };
-        const f = wrap.querySelector('form'); if (!f) return;
-        f.onsubmit = async e => {
-          e.preventDefault(); e.stopPropagation();
-          const fd = Object.fromEntries(new FormData(f));
-          const btn = f.querySelector('button.primary'); btn.disabled = true;
-          try { localStorage.setItem('bz_terms_ok', TERMS_VERSION); } catch { }
-          try {
-            if (f.dataset.form === 'signup') {
-              sentTo = fd.email.trim();
-              const r = await cloud.signUp(sentTo, fd.password, fd.username.trim());
-              if (r.needsVerify) { show('sent'); return; }
-              close(); finishLogin();
-            } else if (f.dataset.form === 'login') {
-              await cloud.signInWithPassword(fd.email.trim(), fd.password);
-              close(); finishLogin();
-            } else if (f.dataset.form === 'forgot') {
-              await cloud.sendPasswordReset(fd.email.trim());
-              wrap.innerHTML = `<div class="auth-sent">${icon('mail')}<h3>Check your inbox</h3><p class="muted">If an account exists for that email, a password reset link is on its way.</p><button class="btn block" data-close>Done</button></div>`;
-            }
-          } catch (err) {
-            btn.disabled = false;
-            if (err.code === 'email_not_confirmed' || /verify your email/.test(err.message)) {
-              sentTo = fd.email.trim();
-              fail(f, err.message, ' <button type="button" class="lnk" data-resend-now>Resend verification email</button>');
-              f.querySelector('[data-resend-now]').onclick = async () => { try { await cloud.resendVerification(sentTo); toast('Verification email sent ✓', 'ok'); } catch (e2) { toast(e2.message, 'err'); } };
-            } else fail(f, err.message);
-          }
-        };
+      box = m; closeIt = close;
+      m.querySelector('[data-sp-cancel]').onclick = () => { sync.cancel(); set('Cancelling…'); };
+    }
+  }).then(() => { box = null; });
+  const off = on('sync-progress', ({ label, pct }) => set(label, pct));
+  try { return await task(set); }
+  finally { off(); if (box) { set('Done', 100); setTimeout(() => { if (box) closeIt(null); }, 350); } }
+}
+// Join another device's library (from a link, QR code or short code)
+async function joinFlow(req) {
+  if (!sync.available()) return toast('Device sync needs the online (GitHub Pages) version of BAZINGA!.', 'err');
+  let secret = req.secret;
+  try {
+    if (!secret) { toast('Checking your code…'); secret = await sync.redeemCode(req.code); }
+    secret = sync.cleanSecret(secret);
+    if (sync.linked() && sync.linkInfo().secret === secret) return toast('This device is already synced ✓', 'ok');
+    const found = await sync.peek(secret).catch(() => null);
+    const hasLocal = store.saved().length || lib.playlists.size || lib.albums.size;
+    let mode = req.mode || 'merge';
+    if (hasLocal && !req.mode) {
+      mode = await modal(`<h3>${icon('cloud')} Sync this device</h3>
+        <p class="muted">Linking to the library from <b>${esc(found?.device || 'your other device')}</b>. This ${sync.linked() ? 'device is already synced with a different library' : 'device already has music'}. What should happen to it?</p>
+        <div class="pick-list">
+          <button class="pick wrap" data-resolve="merge">${cover('', '+', 'sm')}<span><b>Combine both</b><small>Keep this device's music and add the other device's (recommended)</small></span></button>
+          <button class="pick wrap" data-resolve="replace">${cover('', '↺', 'sm')}<span><b>Use only the synced library</b><small>Replace the music on this device with the other device's</small></span></button>
+        </div>`);
+      if (!mode) return;
+    }
+    if (sync.linked()) await sync.leave();
+    await withSyncProgress('Syncing your music', () => sync.join(secret, mode));
+    const S = sync.state();
+    if (S.status === 'error') throw new Error(S.error);
+    toast(found ? `Synced ✓ — ${store.saved().length} songs on this device` : 'Linked ✓ — your music arrives the next time BAZINGA! is open on your other device', 'ok');
+    renderProfileChip(); rerender();
+  } catch (e) { if (e.cancelled) toast('Sync cancelled — nothing changed on this device'); else toast(e.message, 'err'); }
+}
+async function enterCodeDialog() {
+  const r = await modal(`<h3>${icon('link')} Link this device</h3>
+    <p class="muted tiny">On the device that has your music: <b>Settings → Sync your devices → Link a device</b>. Then scan the QR code with this device's camera, open the link, or type the short code here.</p>
+    <form><label class="fld"><span>Short code or sync link</span><input name="c" required autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="K7M2-Q9XA"></label>
+    <div class="modal-actions"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn primary">Link</button></div></form>`);
+  if (!r?.c) return null;
+  const v = r.c.trim();
+  const m = v.match(/#\/(link|c)\/([A-Za-z0-9_-]+)/);
+  if (m) return m[1] === 'link' ? { secret: m[2] } : { code: m[2] };
+  if (sync.cleanSecret(v).length >= 20) return { secret: v };
+  return { code: v };
+}
+// Show the QR code + link + short code so another phone/browser can join
+async function linkDeviceDialog() {
+  if (!sync.available()) return toast('Device sync needs the online (GitHub Pages) version of BAZINGA!.', 'err');
+  if (!sync.linked()) {
+    try { await withSyncProgress('Turning on sync', () => sync.create()); renderProfileChip(); }
+    catch (e) { return toast(e.cancelled ? 'Sync cancelled' : e.message, e.cancelled ? 'info' : 'err'); }
+  }
+  const url = sync.linkURL();
+  let timer = null;
+  await modal(`<div class="link-dlg">
+    <h3>${icon('link')} Link another device</h3>
+    <p class="muted tiny">Scan with the other phone's camera, or open the link in any browser — another browser on this phone works too. That device then stays in sync automatically.</p>
+    <div class="qr-box">${qrSVG(url)}</div>
+    <div class="row-btns center"><button class="btn primary" data-copy-link>${icon('link')}Copy link</button>${navigator.share ? `<button class="btn" data-share-link>${icon('share')}Share</button>` : ''}</div>
+    <div class="code-box">
+      <div class="kicker">Typing it in instead?</div>
+      <div class="code-out" hidden><b class="code-big"></b><span class="tiny muted code-short"></span><span class="tiny muted code-left"></span></div>
+      <button class="btn ghost" data-make-code>Get a short code</button>
+    </div>
+    <p class="tiny muted">Anyone with this link or code can see and change your library — only use it on your own devices.</p>
+    <div class="modal-actions center"><button class="btn" data-close>Done</button></div></div>`, {
+    onMount: m => {
+      m.querySelector('[data-copy-link]').onclick = () => copyText(url);
+      const sh = m.querySelector('[data-share-link]');
+      if (sh) sh.onclick = () => navigator.share({ title: 'BAZINGA! sync link', text: 'Open this to sync your BAZINGA! music:', url }).catch(() => { });
+      const mk = m.querySelector('[data-make-code]');
+      mk.onclick = async () => {
+        mk.disabled = true; mk.textContent = 'Making a code…';
+        try {
+          const code = await sync.makeCode(), until = Date.now() + 15 * 60e3;
+          const out = m.querySelector('.code-out'); out.hidden = false;
+          out.querySelector('.code-big').textContent = sync.prettyCode(code);
+          out.querySelector('.code-short').textContent = sync.codeURL(code).replace(/^https?:\/\//, '');
+          const tick = () => { const s = Math.max(0, Math.round((until - Date.now()) / 1000)); out.querySelector('.code-left').textContent = s ? `Works once, for ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : 'Expired — get a new code'; if (!s) clearInterval(timer); };
+          tick(); clearInterval(timer); timer = setInterval(tick, 1000);
+          mk.textContent = 'Get a new code';
+        } catch (e) { toast(e.message, 'err'); mk.textContent = 'Get a short code'; }
+        mk.disabled = false;
       };
-      wire();
     }
   });
+  clearInterval(timer);
+  if (location.hash.startsWith('#/settings')) rerender();
 }
-async function finishLogin() {
-  if (!profile) { profile = await profileFromAccount(); await showApp(); }
-  else { if (!profile.termsAccepted) { profile.termsAccepted = TERMS_VERSION; await kv.set('profile', profile); } renderProfileChip(); }
-  await afterSignIn('signin');
-  route();
+// ---------- Your synced devices: rename, pause, remove ----------
+const agoText = ts => { if (!ts) return 'not seen yet'; const m = Math.round((Date.now() - ts) / 60e3); return m < 2 ? 'active now' : m < 60 ? `active ${m} min ago` : m < 48 * 60 ? `active ${Math.round(m / 60)} h ago` : `active ${Math.round(m / 1440)} days ago`; };
+const devIcon = n => /iPhone|Android/.test(n) ? '📱' : /iPad/.test(n) ? '📱' : /Mac|Windows|Linux/.test(n) ? '💻' : '🖥️';
+function devicesHTML() {
+  if (!sync.linked()) return '';
+  const list = sync.listDevices();
+  if (!list.length) return '';
+  return `<div class="kicker">Your devices</div>` + list.map(d => `<div class="sdev ${d.paused ? 'paused' : ''}" data-dev="${esc(d.id)}">
+      <span class="sdev-ic" aria-hidden="true">${devIcon(d.autoName || d.name)}</span>
+      <span class="sdev-t"><b>${esc(d.name)}</b>${d.me ? '<em>This device</em>' : ''}<small>${d.paused ? 'Paused' : agoText(d.lastSeen)}${d.autoName && d.name !== d.autoName ? ' · ' + esc(d.autoName) : ''}</small></span>
+      <span class="sdev-b">
+        <button class="ib sm" data-act="dev-rename" data-id="${esc(d.id)}" aria-label="Rename ${esc(d.name)}" title="Rename">${icon('edit')}</button>
+        <button class="ib sm" data-act="dev-pause" data-id="${esc(d.id)}" aria-label="${d.paused ? 'Resume' : 'Pause'} syncing on ${esc(d.name)}" title="${d.paused ? 'Resume syncing' : 'Pause syncing'}">${icon(d.paused ? 'play' : 'pause')}</button>
+        <button class="ib sm danger-t" data-act="dev-remove" data-id="${esc(d.id)}" aria-label="Remove ${esc(d.name)}" title="${d.me ? 'Stop syncing this device' : 'Remove device'}">${icon('trash')}</button>
+      </span></div>`).join('');
 }
-async function setNewPassword() {
-  const r = await modal(`<h3>${icon('shield')} Choose a new password</h3><form>
-    <label class="fld"><span>New password</span><input name="pw" type="password" minlength="8" required autocomplete="new-password"></label>
-    <label class="fld"><span>Repeat new password</span><input name="pw2" type="password" minlength="8" required autocomplete="new-password"></label>
-    <div class="modal-actions"><button type="button" class="btn ghost" data-close>Later</button><button class="btn primary">Save password</button></div></form>`);
-  if (!r) return;
-  if (r.pw !== r.pw2) { toast('Passwords didn\'t match — try again', 'err'); return setNewPassword(); }
-  try { await cloud.updatePassword(r.pw); toast('Password updated ✓', 'ok'); } catch (e) { toast(e.message, 'err'); }
+const redrawDevices = () => { const el = $('#sync-devices'); if (el) el.innerHTML = devicesHTML(); const sl = $('#sync-line'); if (sl) sl.innerHTML = syncLine(); };
+on('devices', redrawDevices);
+async function deviceAction(kind, id) {
+  const d = sync.listDevices().find(x => x.id === id); if (!d) return;
+  if (kind === 'rename') {
+    const r = await modal(`<h3>${icon('edit')} Name this device</h3><form><label class="fld"><span>Device name</span><input name="n" value="${esc(d.name)}" maxlength="40" required></label>
+      <div class="modal-actions"><button type="button" class="btn ghost" data-resolve="auto">Use automatic name${d.autoName ? ` (${esc(d.autoName)})` : ''}</button><button class="btn primary">Save</button></div></form>`);
+    if (r === 'auto') { sync.autoNameDevice(id); toast('Automatic name restored'); }
+    else if (r?.n) { sync.renameDevice(id, r.n); toast('Renamed ✓', 'ok'); }
+  }
+  if (kind === 'pause') {
+    sync.pauseDevice(id, !d.paused);
+    toast(d.paused ? `Syncing resumed on ${d.name}` : `Syncing paused on ${d.name}${d.me ? '' : ' (takes effect next time it\'s open)'}`, 'ok');
+    if (d.me && d.paused) sync.syncNow();
+  }
+  if (kind === 'remove') {
+    if (d.me) return syncMenu('leave');
+    if (!await confirmBox(`Remove ${d.name}?`, `It stops syncing the next time it's open and keeps the music it has. To add it back later, link it again from here.`, 'Remove', true)) return;
+    sync.removeDevice(id); toast(`${d.name} removed`, 'ok');
+  }
+  redrawDevices();
 }
-async function signOutFlow() {
-  const r = await modal(`<h3>Sign out?</h3><p class="muted">Your music stays safe in your account. What should happen on this device?</p>
-    <div class="pick-list">
-      <button class="pick wrap" data-resolve="keep">${cover('', '✓', 'sm')}<span><b>Keep my music here</b><small>Keep using BAZINGA! on this device without syncing</small></span></button>
-      <button class="pick wrap" data-resolve="wipe">${cover('', '✕', 'sm')}<span><b>Remove it from this device</b><small>Good for shared or borrowed devices</small></span></button>
-    </div>`);
-  if (!r) return;
-  await sync.syncNow().catch(() => { });
-  await cloud.signOut(); sync.stop();
-  if (r === 'wipe') return wipeDevice();
-  toast('Signed out — your music is still on this device'); route(); renderProfileChip();
+async function syncMenu(kind) {
+  if (kind === 'leave') {
+    if (!await confirmBox('Stop syncing this device?', 'Your music stays on this device, but changes won\'t reach your other devices any more.', 'Stop syncing')) return;
+    await sync.leave(); toast('This device is no longer synced'); renderProfileChip(); rerender();
+  }
+  if (kind === 'forget') {
+    if (!await confirmBox('Turn off sync everywhere?', 'Every linked device stops syncing the next time it opens. Each device keeps the music it has.', 'Turn off everywhere', true)) return;
+    try { await sync.removeEverywhere(); toast('Sync is off on every device'); renderProfileChip(); rerender(); } catch (e) { toast(e.message, 'err'); }
+  }
 }
 async function wipeDevice() {
   player.stopAll();
@@ -3877,29 +6157,161 @@ async function wipeDevice() {
   if (navigator.serviceWorker) for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister();
   location.replace(location.pathname);
 }
-async function profileChanged() { profile.updatedAt = Date.now(); await kv.set('profile', profile); emit('dirty', 'profile'); renderProfileChip(); sync.pushProfile(); }
+async function profileChanged() { profile.updatedAt = Date.now(); await kv.set('profile', profile); emit('dirty', 'profile'); renderProfileChip(); }
 
 function applySettings() {
+  applyTheme(settings.theme || currentTheme());
   ya.setGoogleClientId(settings.googleClientId || window.BAZINGA_CONFIG?.googleClientId || '');
   meta.setCountry(settings.country);
   yt.setYTSettings({ ytKey: settings.ytKey, customInstance: settings.customInstance, ownerKey: window.BAZINGA_CONFIG?.youtubeApiKey || '' });
   store.setEnrich(settings.enrich !== false);
+  player.setAutoResume(settings.autoResume !== false);
+  keepAwake();
 }
-async function saveSettings(patch) { settings = { ...settings, ...patch }; await kv.set('settings', settings); applySettings(); emit('dirty', 'settings'); }
+
+// ---------- Keep the screen on while BAZINGA! is open ----------
+// Phones stop web music when they lock, so by default the screen stays awake while the app is open.
+// Uses the Screen Wake Lock API; on older iPhones (no Wake Lock) a tiny silent, muted video does the same job.
+let wakeLock = null, awakeVid = null;
+async function keepAwake() {
+  const want = settings.keepAwake !== false && !!profile && document.visibilityState === 'visible' && matchMedia('(pointer: coarse)').matches; // phones & tablets
+  if (!want) {
+    try { await wakeLock?.release(); } catch { } wakeLock = null;
+    awakeVid?.pause();
+    return;
+  }
+  if ('wakeLock' in navigator) {
+    if (wakeLock && !wakeLock.released) return;
+    try { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener?.('release', () => { wakeLock = null; }); } catch { wakeLock = null; }
+    return;
+  }
+  if (!awakeVid) {
+    awakeVid = document.createElement('video');
+    Object.assign(awakeVid, { muted: true, loop: true, playsInline: true, src: 'media/awake.mp4' });
+    awakeVid.setAttribute('playsinline', ''); awakeVid.setAttribute('muted', ''); awakeVid.setAttribute('aria-hidden', 'true');
+    awakeVid.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;left:0;top:0';
+    document.body.appendChild(awakeVid);
+  }
+  awakeVid.play().catch(() => { });
+}
+document.addEventListener('visibilitychange', () => keepAwake());
+// Some browsers only grant it after a tap — try again on the first touches until it holds
+['pointerdown', 'keydown'].forEach(ev => document.addEventListener(ev, () => { if (settings.keepAwake !== false && profile && !(wakeLock && !wakeLock.released) && !(awakeVid && !awakeVid.paused)) keepAwake(); }, { passive: true }));
+// Colour swatches (welcome card + Settings → You). Tapping one previews it instantly.
+const themePicker = (cur = currentTheme()) => `<div class="theme-pick" role="radiogroup" aria-label="Theme colour">${THEMES.map(([k, l, c]) =>
+  `<button type="button" class="tp ${k === cur ? 'on' : ''}" data-theme="${k}" role="radio" aria-checked="${k === cur}" aria-label="${l}" title="${l}" style="--c:rgb(${c.join(' ')})"><i>${icon('check')}</i><span>${l}</span></button>`).join('')}</div>`;
+function markThemePicks(name) { $$('.theme-pick .tp').forEach(b => { const on = b.dataset.theme === name; b.classList.toggle('on', on); b.setAttribute('aria-checked', on); }); }
+// Each setting remembers when YOU last changed it, so synced devices know which value is newer.
+// Saving a form with an unchanged (or still empty) field doesn't count as a change.
+async function saveSettings(patch) {
+  const ts = { ...(settings._ts || {}) };
+  for (const [k, v] of Object.entries(patch)) if (JSON.stringify(settings[k]) !== JSON.stringify(v)) ts[k] = Date.now();
+  settings = { ...settings, ...patch, _ts: ts };
+  await kv.set('settings', settings); applySettings(); emit('dirty', 'settings');
+}
 
 async function termsGate() {
   while (profile.termsAccepted !== TERMS_VERSION) {
+    hideSplash();
     const r = await modal(`<h3>${icon('shield')} Privacy Policy & Terms</h3>
       <p class="muted tiny">${profile.termsAccepted ? 'Our terms have been updated. ' : ''}Please read and accept to keep using BAZINGA!.</p>
       <div class="legal-box">${LEGAL_HTML}</div>
       <form><label class="agree"><input type="checkbox" name="ok" required><span>I have read and agree to the Privacy Policy and Terms of Use, and I understand BAZINGA! is provided as-is with no liability.</span></label>
       <div class="modal-actions"><button type="button" class="btn ghost" data-resolve="no">Decline</button><button class="btn primary">Accept</button></div></form>`, { wide: true, locked: true });
     if (r && r.ok) { profile.termsAccepted = TERMS_VERSION; profile.termsAcceptedAt = new Date().toISOString(); await kv.set('profile', profile); emit('dirty', 'terms'); }
-    else if (r === 'no') await modal(`<h3>You need to accept to use BAZINGA!</h3><p class="muted">If you don't agree, you can delete your account and all its data from this device.</p>
+    else if (r === 'no') await modal(`<h3>You need to accept to use BAZINGA!</h3><p class="muted">If you don't agree, you can erase all of BAZINGA!'s data from this device.</p>
       <div class="modal-actions"><button class="btn danger" data-resolve="del">Delete my data</button><button class="btn primary" data-resolve="back">Go back</button></div>`, { locked: true })
       .then(x => x === 'del' && deleteAccount());
   }
 }
+
+// ---------- Screen lock: ignore touches while the music plays ----------
+// Lock with the 🔒 button (top bar / sidebar / full-screen player) or by tapping an empty spot of
+// the screen 3 times quickly. Tap 3 times anywhere to unlock. Settings → Playback turns it off.
+let appLocked = false;
+const lockFeature = () => settings.lockFeature !== false;
+function setLocked(on) {
+  appLocked = !!on;
+  document.body.classList.toggle('app-locked', appLocked);
+  let ov = $('#lock-layer');
+  if (!ov) {
+    ov = document.createElement('div'); ov.id = 'lock-layer'; ov.hidden = true;
+    ov.setAttribute('role', 'dialog'); ov.setAttribute('aria-label', 'Screen locked');
+    ov.innerHTML = `<div class="lock-pill">${icon('lock')}<span><b>Locked</b><small>Tap 3 times to unlock</small></span></div>`;
+    document.body.appendChild(ov);
+  }
+  ov.hidden = !appLocked;
+  if (appLocked) { try { document.activeElement?.blur(); } catch { } closeMenuSafe(); flashLockPill(); }
+  else toast('Unlocked', 'ok');
+}
+function closeMenuSafe() { const m = $('#menu-root'); if (m) m.innerHTML = ''; }
+let pillT = null;
+function flashLockPill() {
+  const p = $('#lock-layer .lock-pill'); if (!p) return;
+  p.classList.add('show'); clearTimeout(pillT); pillT = setTimeout(() => p.classList.remove('show'), 2600);
+}
+function applyLockSetting() { document.body.classList.toggle('lock-off', !lockFeature()); }
+function wireLock() {
+  applyLockSetting();
+  let taps = [];
+  const interactive = 'button, a, input, select, textarea, label, summary, [data-act], [data-p], [contenteditable], .row, .card, .qrow, .modal-wrap, .menu, .menu-back, #yt-dock, .seek, .vol';
+  document.addEventListener('pointerdown', e => {
+    if (!appLocked && (!lockFeature() || !e.isPrimary || e.target.closest(interactive))) { taps = []; return; }
+    const now = Date.now(), last = taps[taps.length - 1];
+    if (last && (now - last.t > 500 || Math.hypot(e.clientX - last.x, e.clientY - last.y) > 60)) taps = [];
+    taps.push({ t: now, x: e.clientX, y: e.clientY });
+    if (appLocked) flashLockPill();
+    if (taps.length >= 3) { taps = []; setLocked(!appLocked); }
+  }, true);
+  // While locked, nothing underneath reacts: no taps, keys, scrolling or zooming
+  const block = e => { if (appLocked) { e.preventDefault(); e.stopPropagation(); } };
+  ['click', 'dblclick', 'contextmenu', 'keydown', 'keypress', 'wheel', 'touchmove', 'gesturestart'].forEach(ev => document.addEventListener(ev, block, { capture: true, passive: false }));
+}
+
+// ---------- Keep the page pinned to the screen ----------
+// iPhones scroll the whole page when the keyboard opens (or after a bounce) and sometimes leave it
+// there, which lifts the bottom tab bar and leaves a gap under it — most visible in the installed app.
+// Only the full-screen player scrolls the page on purpose, so everywhere else snap it back.
+function pinPage() {
+  if (document.body.classList.contains('np-open')) return;
+  if (window.scrollY || document.documentElement.scrollTop || document.body.scrollTop) { window.scrollTo(0, 0); document.documentElement.scrollTop = 0; document.body.scrollTop = 0; }
+}
+const pinSoon = () => { setTimeout(pinPage, 60); setTimeout(pinPage, 350); };
+document.addEventListener('focusout', pinSoon);
+window.addEventListener('orientationchange', pinSoon);
+window.addEventListener('pageshow', pinSoon);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pinSoon(); });
+window.visualViewport?.addEventListener('resize', pinSoon);
+window.addEventListener('scroll', () => { if (!document.body.classList.contains('np-open') && !isTypingNow()) pinSoon(); }, { passive: true });
+const isTypingNow = () => document.activeElement?.matches?.('input,textarea,select');
+
+// ---------- Phone top bar: shrink the logo text until everything fits ----------
+// (Fonts and screen widths differ between phones, so measure instead of guessing.)
+function fitTopbar() {
+  const bar = $('.topbar'), wm = $('.brand-m .wordmark');
+  if (!bar || !wm || getComputedStyle(bar).display === 'none') return;
+  document.documentElement.style.removeProperty('--wm-size');
+  let size = parseFloat(getComputedStyle(wm).fontSize) || 22, n = 0;
+  const over = () => bar.scrollWidth > bar.clientWidth + 1 || [...bar.children].some(c => c.offsetParent && c.getBoundingClientRect().right > bar.getBoundingClientRect().right - 4);
+  while (over() && size > 13 && n++ < 20) { size -= 1; document.documentElement.style.setProperty('--wm-size', size + 'px'); }
+}
+window.addEventListener('resize', debounce(fitTopbar, 150));
+document.fonts?.ready?.then(() => fitTopbar());
+
+// ---------- Live clock on the home hero (the device's own time zone & 12/24-hour setting) ----------
+const clockText = () => new Date().toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+let clockTimer = null;
+function startClock() {
+  clearTimeout(clockTimer);
+  const tick = () => {
+    const els = $$('[data-clock]'); if (!els.length) return; // stops when you leave Home
+    const t = clockText(); els.forEach(el => { if (el.textContent !== t) el.textContent = t; });
+    const d = $('[data-date]'); if (d) d.textContent = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+    clockTimer = setTimeout(tick, 60000 - Date.now() % 60000 + 50);
+  };
+  tick();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && $('[data-clock]')) startClock(); });
 
 // ---------- Remember where you were (refresh / reopening the app lands on the same spot) ----------
 const SPOT_KEY = 'bz_spot';
@@ -3931,18 +6343,19 @@ async function showApp() {
   $$('.ni').forEach(el => { const n = [...el.classList].find(c => c.startsWith('ni-')).slice(3); el.outerHTML = icon(n); });
   $('#main').addEventListener('scroll', saveSpotSoon, { passive: true });
   wireToTop();
-  setTimeout(() => maybeInstallPrompt(), 25000);
+  setTimeout(launchPopups, 3500);
   renderProfileChip(); renderSidebarPlaylists(); renderPlayer();
+  requestAnimationFrame(fitTopbar); setTimeout(fitTopbar, 800);
   initVoice({
     go: h => { location.hash = h; }, back: () => goBack(),
     search: (q, tab = 'all') => { lastSearch.q = q; if (location.hash === '#/search/' + tab) route(); else location.hash = '#/search/' + tab; },
     openNP: () => openNP(), closeNP: () => closeNP(), lyrics: on => setLyrics(on), toast
   });
-  route();
+  route().finally(() => { hideSplash(); setTimeout(() => player.resumeLast(), 2000); }); // carry on with the music if it was playing when you left
+  (window.requestIdleCallback || (f => setTimeout(f, 2500)))(iosStartupImage);
   try { speechSynthesis.addEventListener('voiceschanged', () => { if (location.hash.startsWith('#/settings') && !$('#set-voice')) rerender(); }); } catch { }
   setVoicePrefs({ name: settings.voiceName || '' });
-  if (settings.wake && wakeSupported) setWake(true);
-  maybeSupportPopup();
+  setWake(false); // no background listening: the mic is only on while the assistant is open
   if (navigator.storage?.persist) navigator.storage.persist();
 }
 
@@ -3960,6 +6373,51 @@ function wireToTop() {
   btn.onclick = () => { main.scrollTo({ top: 0, behavior: 'smooth' }); hide(); };
 }
 
+// ---------- iPhone/iPad launch image ----------
+// Opening a Home Screen web app on iPhone shows a "startup image" while the app loads — without one it's
+// a plain black screen. iOS takes that image when you tap "Add to Home Screen", so BAZINGA! draws one
+// that looks exactly like its splash screen (your colour, the bolt, the wordmark) at this phone's size.
+function iosStartupImage() {
+  if (!isIOS() || isStandalone()) return;
+  try {
+    document.querySelectorAll('link[rel="apple-touch-startup-image"]').forEach(l => l.remove());
+    const css = getComputedStyle(document.documentElement);
+    const volt = css.getPropertyValue('--volt').trim() || '#ffd60a', volt2 = css.getPropertyValue('--volt-2').trim() || '#ff9500', rgb = css.getPropertyValue('--volt-rgb').trim() || '255 214 10';
+    const dpr = Math.min(3, devicePixelRatio || 2), sw = screen.width, sh = screen.height;
+    const draw = (w, h) => {
+      const c = document.createElement('canvas'); c.width = w * dpr; c.height = h * dpr;
+      const g = c.getContext('2d'); g.scale(dpr, dpr);
+      g.fillStyle = '#060607'; g.fillRect(0, 0, w, h);
+      const r = Math.max(w, h) * .55, gr = g.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, r);
+      gr.addColorStop(0, `rgb(${rgb.split(' ').join(',')},.3)`); gr.addColorStop(.32, `rgb(${rgb.split(' ').join(',')},.08)`); gr.addColorStop(.6, 'rgba(0,0,0,0)');
+      g.fillStyle = gr; g.fillRect(0, 0, w, h);
+      const size = Math.min(Math.min(w, h) * .34, 170), x = w / 2 - size / 2, y = h / 2 - size / 2 - 40;
+      g.save(); g.translate(x, y); g.scale(size / 24, size / 24);
+      const bolt = new Path2D('M11.4 1.2h6.8l-5.1 7.9h5.6L6.2 22.8l3.6-10H5.1z');
+      g.fillStyle = volt; g.fill(bolt);
+      g.fillStyle = '#fff'; g.fill(new Path2D('M11.4 1.2h1.9L8.2 11.1H6.4z'));
+      g.fillStyle = volt2; g.fill(new Path2D('M18.7 9.1 6.2 22.8l1.2-3.4 9.3-10.3z'));
+      g.lineWidth = 1.4; g.lineJoin = 'round'; g.strokeStyle = '#000'; g.stroke(bolt);
+      g.restore();
+      const fs = Math.max(30, Math.min(58, Math.min(w, h) * .09));
+      g.font = `italic 900 ${fs}px "Arial Black", system-ui, sans-serif`; g.textAlign = 'center'; g.textBaseline = 'top';
+      const ty = y + size + 18;
+      g.fillStyle = volt; g.fillText('BAZINGA!', w / 2 + 6, ty + 6);
+      g.fillStyle = '#000'; g.fillText('BAZINGA!', w / 2 + 3, ty + 3);
+      g.fillStyle = '#fff'; g.fillText('BAZINGA!', w / 2, ty);
+      return c.toDataURL('image/jpeg', 0.9); // ~10× smaller than PNG for this soft-glow picture
+    };
+    const add = (w, h, orient) => {
+      const l = document.createElement('link'); l.rel = 'apple-touch-startup-image';
+      l.media = `(device-width: ${Math.min(sw, sh)}px) and (device-height: ${Math.max(sw, sh)}px) and (-webkit-device-pixel-ratio: ${dpr}) and (orientation: ${orient})`;
+      l.href = draw(w, h); document.head.appendChild(l);
+    };
+    add(Math.min(sw, sh), Math.max(sw, sh), 'portrait');
+    add(Math.max(sw, sh), Math.min(sw, sh), 'landscape');
+  } catch { }
+}
+on('theme', () => setTimeout(iosStartupImage, 300));
+
 // ---------- "Add to Home Screen" ----------
 // Chrome/Edge/Samsung/Brave on Android & desktop give us a real install button; iPhone/iPad
 // (Safari, and Chrome/Edge/Firefox there) and Firefox on Android get short step-by-step instructions.
@@ -3968,88 +6426,109 @@ window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); instal
 window.addEventListener('appinstalled', () => { installEvt = null; kv.set('a2hs', { done: true }); toast('BAZINGA! is on your Home Screen ⚡', 'ok'); });
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// Counts each time the app is opened (a reload in the same tab doesn't count again)
+async function countLaunch() {
+  let fresh = true; try { fresh = !sessionStorage.getItem('bz_launch'); sessionStorage.setItem('bz_launch', '1'); } catch { }
+  const n = ((await kv.get('launches')) || 0) + (fresh ? 1 : 0);
+  if (fresh) await kv.set('launches', n);
+  return { n, fresh };
+}
+const isInstalled = async () => isStandalone() || !!((await kv.get('a2hs')) || {}).done;
+// First visit: "Add to Home Screen". Then every 5th visit until it's installed or "Don't show again".
+async function launchPopups() {
+  const { n, fresh } = await countLaunch();
+  const busy = () => !profile || $('.modal-wrap') || $('#mix-ov') || document.body.classList.contains('np-open');
+  if (!fresh || busy()) return;
+  const a2 = (await kv.get('a2hs')) || {};
+  if (!a2.never && !(await isInstalled()) && (n === 1 || n % 5 === 0)) await maybeInstallPrompt();
+}
 async function maybeInstallPrompt(force = false) {
   if (isStandalone()) { if (force) toast('BAZINGA! is already installed on this device ✓', 'ok'); return; }
   const st = (await kv.get('a2hs')) || {};
-  if (!force) {
-    if (st.done || Date.now() < (st.snooze || 0)) return;
-    const touch = matchMedia('(pointer: coarse)').matches;
-    if (!touch && !installEvt) return;                       // desktops only when the browser can install
-    if ($('.modal-wrap') || document.body.classList.contains('np-open') || $('#voice.on')) return;
-  }
   const ios = isIOS(), ua = navigator.userAgent;
+  // Samsung Internet wraps installed sites in its own outdated Android package, which Google Play
+  // Protect blocks ("Unsafe app blocked"). Nothing on our side can change that package, so on
+  // Samsung Internet we never use its installer and send people to Chrome to install instead.
+  const samsung = /SamsungBrowser/i.test(ua) && /android/i.test(ua);
+  const canPrompt = installEvt && !samsung;
+  const chromeIntent = `intent://${location.host}${location.pathname}#Intent;scheme=https;package=com.android.chrome;end`;
   const shareIc = '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M5 11v9h14v-9"/></svg>';
   const dots = '<svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="19" r="1.8" fill="currentColor"/></svg>';
-  const steps = installEvt ? '' : ios ? `<ol class="a2-steps"><li>Tap the <b>Share</b> button <span class="a2-ic">${shareIc}</span> ${/CriOS|FxiOS|EdgiOS/.test(ua) ? '(top or bottom of the screen)' : 'in the toolbar'}.</li><li>Scroll and tap <b>Add to Home Screen</b> <span class="a2-ic">${icon('plus')}</span>.</li><li>Tap <b>Add</b>. Done — BAZINGA! opens like an app.</li></ol>`
+  const steps = canPrompt ? '' : samsung ? `<p class="a2-warn">${icon('shield')}<span>Samsung Internet's installer makes an app that Google Play Protect blocks. Install BAZINGA! from another browser instead — <b>Chrome, Firefox, Microsoft Edge, Brave or Opera</b> all work.</span></p>
+      <ol class="a2-steps"><li>Tap <b>Copy link</b>, open one of those browsers (get one free from the Play Store if you need to) and paste the link.</li><li>In that browser, open its menu <span class="a2-ic">${dots}</span> and tap <b>Install</b> or <b>Add to Home screen</b>.</li><li>Bring your music along: here, <b>Settings → Sync your devices → Link a device</b>, then open that link in the new browser.</li></ol>` : ios ? `<ol class="a2-steps"><li>Tap the <b>Share</b> button <span class="a2-ic">${shareIc}</span> ${/CriOS|FxiOS|EdgiOS/.test(ua) ? '(top or bottom of the screen)' : 'in the toolbar'}.</li><li>Scroll and tap <b>Add to Home Screen</b> <span class="a2-ic">${icon('plus')}</span>.</li><li>Tap <b>Add</b>. Done — BAZINGA! opens like an app.</li></ol>`
     : /Firefox/i.test(ua) ? `<ol class="a2-steps"><li>Tap the menu <span class="a2-ic">${dots}</span>.</li><li>Tap <b>Install</b> (or <b>Add to Home screen</b>).</li></ol>`
-    : /SamsungBrowser/i.test(ua) ? `<ol class="a2-steps"><li>Tap the menu <span class="a2-ic">≡</span>.</li><li>Tap <b>Add page to</b> → <b>Home screen</b>.</li></ol>`
     : `<ol class="a2-steps"><li>Open your browser menu <span class="a2-ic">${dots}</span>.</li><li>Tap <b>Install app</b> or <b>Add to Home screen</b>.</li></ol>`;
   const r = await modal(`<div class="a2hs">
-      <div class="a2-icon"><img src="icons/app-192.png" alt="BAZINGA! app icon" width="96" height="96"></div>
+      <div class="a2-icon"><img src="${logoSrc('app-192')}" alt="BAZINGA! app icon" width="96" height="96"></div>
       <h3>Add BAZINGA! to your Home Screen</h3>
       <p class="muted">One tap away, full screen like a real app, and music keeps going better in the background.</p>
       ${steps}
-      <div class="modal-actions center">${installEvt ? `<button class="btn ghost" data-resolve="later">Not now</button><button class="btn primary" data-resolve="install">${icon('plus')}Add to Home Screen</button>` : `<button class="btn ghost" data-resolve="never">Don't show again</button><button class="btn primary" data-resolve="later">Got it</button>`}</div>
-    </div>`);
-  if (r === 'install' && installEvt) {
+      <div class="modal-actions center">${canPrompt ? `<button class="btn primary" data-resolve="install">${icon('plus')}Add to Home Screen</button>` : samsung ? `<button class="btn primary" type="button" data-copy-app>${icon('link')}Copy link</button><a class="btn" href="${esc(chromeIntent)}">Open in Chrome</a>` : `<button class="btn primary" data-resolve="later">Got it</button>`}</div>
+      <button class="lnk tiny a2-never" data-resolve="never">Don't show this again</button>
+    </div>`, { onMount: m => { const c = m.querySelector('[data-copy-app]'); if (c) c.onclick = async () => toast(await copyText(location.origin + location.pathname) ? 'Link copied — paste it into your other browser' : location.origin + location.pathname, 'ok'); } });
+  if (r === 'install' && canPrompt) {
     installEvt.prompt();
-    try { const c = await installEvt.userChoice; if (c.outcome === 'accepted') st.done = true; else st.snooze = Date.now() + 14 * 864e5; } catch { }
+    try { const c = await installEvt.userChoice; if (c.outcome === 'accepted') st.done = true; } catch { }
     installEvt = null;
-  } else if (r === 'never') st.done = true;
-  else st.snooze = Date.now() + 10 * 864e5;
+  } else if (r === 'never') st.never = true;
   kv.set('a2hs', st);
 }
 
-// ================= ONBOARDING =================
-function onboarding() {
+// ================= WELCOME (no sign-up, no login) =================
+// One tap to start. Name and photo are optional and can be set any time in Settings.
+function welcome(joinReq = null) {
   $('#app').hidden = true;
   const ob = $('#onboarding'); ob.hidden = false;
-  let pic = '';
+  const canSync = sync.available();
   ob.innerHTML = `<div class="ob-card">
-    <div class="ob-brand"><span class="logo-mark big"><img src="icons/icon-512.png" class="ob-logo" alt=""></span><h1 class="wordmark">BAZINGA!</h1></div>
-    <p class="muted">Your Spotify library, turned into YouTube music videos & audio — with a full player, albums, offline files and backups.</p>
+    <div class="ob-brand"><span class="logo-mark big"><img src="${logoSrc('icon-512')}" class="ob-logo" alt=""></span><h1 class="wordmark">BAZINGA!</h1></div>
+    <p class="muted ob-sub">${joinReq ? 'Almost there! This browser will sync with your music from your other device.' : 'All your favorite songs from Spotify and Apple Music, playing as music videos and audio in one free player. No sign up, no login, just press play ⚡'}</p>
+    ${!joinReq ? `<form id="ob-form" class="ob-form" novalidate>
+      <label class="ob-pic" title="Add a profile picture (optional)"><input type="file" accept="image/*" id="ob-file" hidden><div class="avatar xl" id="ob-avatar">${icon('user')}</div><span>Add photo</span></label>
+      <label class="fld"><span>Pick a username</span><input name="username" id="ob-name" maxlength="30" autocomplete="nickname" placeholder="e.g. thunderkid" enterkeyhint="go"></label>
+      <div class="fld ob-theme"><span>Pick your color</span>${themePicker()}</div>
+    </form>` : ''}
     <label class="agree ob-terms"><input type="checkbox" id="ob-terms"><span>I agree to the <a class="lnk" href="#" id="ob-legal">Privacy Policy & Terms of Use</a>. BAZINGA! is provided as-is and isn't liable for anything.</span></label>
-    ${cloud.configured() ? `<div class="ob-acct">
-      <div class="ob-h">${icon('cloud')}<div><b>Sync across all your devices</b><small>Free account · log in or sign up</small></div></div>
-      ${ssoButtons()}
-    </div>
-    <div class="or"><span>or use without an account</span></div>` : ''}
-    <form id="ob-form">
-      <label class="ob-pic" title="Add a profile picture">
-        <input type="file" accept="image/*" id="ob-file" hidden>
-        <div class="avatar xl" id="ob-avatar">${icon('user')}</div>
-        <span>Add photo</span>
-      </label>
-      <label class="fld"><span>Pick a username</span><input name="username" required maxlength="30" autocomplete="nickname" placeholder="e.g. thunderkid"></label>
-      <button class="btn primary big">Let's go ${icon('play')}</button>
-      <p class="tiny muted">No email, no password. Just a name and a picture, saved only on this device. You can create an account later to sync, or delete everything any time in Settings.</p>
-    </form>
-    <button class="btn ghost" id="ob-restore">${icon('restore')}Restore from a backup file</button>
+    <button class="btn primary big" id="ob-go">${joinReq ? `${icon('link')}Sync this browser` : `Let's go ${icon('play')}`}</button>
+    ${!joinReq && canSync ? `<button class="btn" id="ob-link">${icon('qr')}I use BAZINGA! on another device</button>` : ''}
+    ${!joinReq ? `<button class="btn ghost" id="ob-restore">${icon('restore')}Restore from a backup file</button>` : ''}
+    <p class="tiny muted">No email, no password — your name and music are saved on this device.</p>
     <p class="copyright">© 2026 Abbel Dawit · BAZINGA!</p>
   </div>`;
   $('#ob-legal').onclick = e => { e.preventDefault(); showLegal(); };
-  $$('#onboarding [data-act="sso"]').forEach(b => b.onclick = e => {
-    e.preventDefault(); e.stopPropagation();
-    if (!$('#ob-terms').checked) { $('.ob-terms').classList.add('shake'); setTimeout(() => $('.ob-terms')?.classList.remove('shake'), 600); return toast('Please accept the Privacy Policy & Terms first', 'err'); }
-    if (b.dataset.p === 'email') openAuth('signup'); else startProvider(b.dataset.p);
-  });
-  $('#ob-file').onchange = async e => {
-    const f = e.target.files[0]; if (!f) return;
-    pic = await imageToDataURL(f, 256);
-    $('#ob-avatar').innerHTML = `<img src="${pic}" alt="">`;
+  hideSplash();
+  setTimeout(iosStartupImage, 2500);
+  const termsOk = () => {
+    if ($('#ob-terms').checked) return true;
+    $('.ob-terms').classList.add('shake'); setTimeout(() => $('.ob-terms')?.classList.remove('shake'), 600);
+    toast('Please accept the Privacy Policy & Terms first', 'err'); return false;
   };
-  $('#ob-form').onsubmit = async e => {
-    e.preventDefault();
-    const username = new FormData(e.target).get('username').trim();
-    if (!username) return;
-    if (!$('#ob-terms').checked) { $('.ob-terms').classList.add('shake'); setTimeout(() => $('.ob-terms')?.classList.remove('shake'), 600); return toast('Please accept the Privacy Policy & Terms first', 'err'); }
-    profile = { username, picture: pic, createdAt: Date.now(), termsAccepted: TERMS_VERSION, termsAcceptedAt: new Date().toISOString() };
+  let pic = '';
+  const fileIn = $('#ob-file');
+  if (fileIn) fileIn.onchange = async e => { const f = e.target.files[0]; if (!f) return; pic = await imageToDataURL(f, 256); $('#ob-avatar').innerHTML = `<img src="${pic}" alt="">`; };
+  const nameOk = () => {
+    const i = $('#ob-name'); if (!i) return true;
+    if (i.value.trim()) return true;
+    i.focus(); i.closest('.fld').classList.add('shake'); setTimeout(() => i.closest('.fld')?.classList.remove('shake'), 600);
+    toast('Pick a username first', 'err'); return false;
+  };
+  $('#ob-form')?.addEventListener('submit', e => { e.preventDefault(); $('#ob-go').click(); });
+  ob.addEventListener('click', e => { const b = e.target.closest('[data-theme]'); if (!b) return; applyTheme(b.dataset.theme); markThemePicks(b.dataset.theme); });
+  const start = async (req, name = '') => {
+    profile = { username: name || 'Listener', picture: name ? pic : '', createdAt: Date.now(), updatedAt: name ? Date.now() : 0, termsAccepted: TERMS_VERSION, termsAcceptedAt: new Date().toISOString() };
     await kv.set('profile', profile);
     emit('dirty', 'profile');
+    await saveSettings({ theme: currentTheme() });
     location.hash = '#/home';
-    showApp();
+    await sync.restore();
+    await showApp();
+    if (req) joinFlow({ ...req, mode: 'replace' });
   };
-  $('#ob-restore').onclick = () => pickFile('.json,application/json', async f => {
+  $('#ob-go').onclick = () => { if (!joinReq && !nameOk()) return; if (termsOk()) start(joinReq, joinReq ? '' : $('#ob-name').value.trim().slice(0, 30)); };
+  const lk = $('#ob-link');
+  if (lk) lk.onclick = async () => { if (!termsOk()) return; const req = await enterCodeDialog(); if (req) start(req); };
+  const rs = $('#ob-restore');
+  if (rs) rs.onclick = () => pickFile('.json,application/json', async f => {
     try { await backup.restoreFromFile(f); location.reload(); } catch (err) { toast(err.message, 'err'); }
   });
 }
@@ -4059,10 +6538,10 @@ window.addEventListener('hashchange', () => profile && profile.termsAccepted ===
 const showLegal = () => modal(`<h3>${icon('shield')} Privacy Policy & Terms</h3><div class="legal-box">${LEGAL_HTML}</div>`, { wide: true });
 // Browser tab title: "BAZINGA! - <page>"
 const setTitle = x => { document.title = 'BAZINGA! - ' + (x || APP_TAGLINE); };
-const TITLES = { home: APP_TAGLINE, search: 'Search', import: 'Settings', offline: 'Offline', settings: 'Settings', queue: 'Queue', legal: 'Privacy & Terms', s: 'Shared music', support: 'Support' };
-const LIB_TABS = { songs: 'Songs', liked: 'Liked Songs', playlists: 'Playlists', albums: 'Albums', artists: 'Artists' };
+const TITLES = { new: 'New from your top artists', home: APP_TAGLINE, search: 'Search', import: 'Settings', offline: 'Offline', settings: 'Settings', queue: 'Queue', legal: 'Privacy & Terms', s: 'Shared music', r: 'Shared music' };
+const LIB_TABS = { liked: 'Liked Songs', songs: 'Songs', playlists: 'Playlists', albums: 'Albums', artists: 'Artists' };
 // Where "Back" goes when there's no in-app history (e.g. a shared link opened directly)
-const BACK_TO = { artist: ['#/library/artists', 'Artists'], album: ['#/library/albums', 'Albums'], playlist: ['#/library/playlists', 'Playlists'], genre: ['#/home', 'Home'], s: ['#/home', 'Home'], legal: ['#/settings', 'Settings'], queue: ['#/home', 'Home'] };
+const BACK_TO = { new: ['#/home', 'Home'], artist: ['#/library/artists', 'Artists'], album: ['#/library/albums', 'Albums'], playlist: ['#/library/playlists', 'Playlists'], genre: ['#/home', 'Home'], s: ['#/home', 'Home'], r: ['#/home', 'Home'], legal: ['#/settings', 'Settings'], queue: ['#/home', 'Home'] };
 const navStack = [];
 function goBack() {
   const name = (location.hash.replace(/^#\/?/, '').split('/')[0]);
@@ -4070,25 +6549,32 @@ function goBack() {
   else location.hash = (BACK_TO[name] || ['#/home'])[0];
 }
 
-async function route() {
+// soft: redraw the page you're on in place (library changed) — no loader flash, no scroll jump, menus stay
+async function route({ soft = false } = {}) {
+  if (/^#\/(link|c)\//.test(location.hash)) { const req = readJoinLink(); if (req) joinFlow(req); return route(); }
   const my = ++routeToken;
   const full = location.hash || '#/home';
   if (navStack[navStack.length - 2] === full) navStack.pop(); else if (navStack[navStack.length - 1] !== full) navStack.push(full);
   if (navStack.length > 50) navStack.shift();
   const h = location.hash.replace(/^#\/?/, '') || 'home';
   const [name, ...rest] = h.split('/');
-  setTitle(name === 'library' ? (LIB_TABS[rest[0] || 'songs'] || 'Library') : (TITLES[name] || (name === 'genre' ? decodeURIComponent(rest[0] || '') : APP_TAGLINE)));
+  setTitle(name === 'library' ? (LIB_TABS[rest[0] || 'liked'] || 'Library') : (TITLES[name] || (name === 'genre' ? decodeURIComponent(rest[0] || '') : APP_TAGLINE)));
   const arg = rest.map(decodeURIComponent);
   lists.clear(); sections.clear(); pagers.clear();
+  $('#main')?.removeEventListener('scroll', settingsSpy);
   $$('.nav a, .tabbar a').forEach(a => a.classList.toggle('on', a.dataset.r === name || (name === 'import' && a.dataset.r === 'settings')));
-  if (!restoreSpot?.np && document.body.classList.contains('np-open')) closeNP('nav');
-  $('#modal-root').innerHTML = ''; $('#menu-root').innerHTML = '';
-  closeQueueOnMobile();
   const v = view();
-  v.scrollTop = 0; $('#main').scrollTop = 0;
-  const routes = { home: vHome, search: vSearch, library: vLibrary, playlist: vPlaylist, album: vAlbum, artist: vArtist, import: () => vSettings(['import']), offline: vOffline, settings: vSettings, s: vShared, queue: vQueue, genre: vGenre, legal: vLegal, support: vSupport };
+  if (!soft) {
+    if (!restoreSpot?.np && document.body.classList.contains('np-open')) closeNP('nav');
+    $('#modal-root').innerHTML = ''; $('#menu-root').innerHTML = '';
+    closeQueueOnMobile();
+    v.scrollTop = 0; $('#main').scrollTop = 0;
+  }
+  const routes = { new: vNewReleases, home: vHome, search: vSearch, library: vLibrary, playlist: vPlaylist, album: vAlbum, artist: vArtist, import: () => vSettings(['import']), offline: vOffline, settings: vSettings, s: vShared, r: vRelayShare, queue: vQueue, genre: vGenre, legal: vLegal };
   const fn = routes[name] || vHome;
-  v.innerHTML = loader();
+  // the old page's "load more" / artist-picture watchers go with it (they'd otherwise pile up over a long session)
+  moreObs.disconnect(); apicObs?.disconnect();
+  if (!soft) v.innerHTML = loader();
   // Back button on detail pages (artist, album, playlist, genre, shared, …) — added as soon as the
   // page appears, not after slow lookups finish
   const addBack = () => {
@@ -4115,7 +6601,7 @@ async function route() {
 }
 function backLabel(hash) {
   const [n, a] = hash.replace(/^#\/?/, '').split('/');
-  if (n === 'library') return LIB_TABS[a || 'songs'] || 'Library';
+  if (n === 'library') return LIB_TABS[a || 'liked'] || 'Library';
   if (n === 'artist') return decodeURIComponent(a || 'Artist');
   if (n === 'playlist') return lib.playlists.get(a)?.name || 'Playlist';
   if (n === 'album') return 'Album';
@@ -4123,36 +6609,115 @@ function backLabel(hash) {
   return TITLES[n] === APP_TAGLINE ? 'Home' : (TITLES[n] || 'Back');
 }
 const stale = my => my !== routeToken;
+// When you last scrolled / touched the page: a quiet redraw waits until you've stopped (no stutter mid-scroll)
+let lastScrollAt = 0;
+const markScroll = () => { lastScrollAt = Date.now(); };
+addEventListener('scroll', markScroll, { passive: true, capture: true });
+addEventListener('touchmove', markScroll, { passive: true });
+addEventListener('wheel', markScroll, { passive: true });
+const idle = window.requestIdleCallback ? f => requestIdleCallback(f, { timeout: 900 }) : f => setTimeout(f, 60);
 const rerender = debounce(() => {
+  if (Date.now() - lastScrollAt < 450) { rerender(); return; }
+  idle(redrawNow);
+}, 250);
+function redrawNow() {
+  if (Date.now() - lastScrollAt < 450) { rerender(); return; }
   // Re-render the current view softly when library changes (keeps scroll)
   const sc = $('#main').scrollTop;
-  route().then(() => { $('#main').scrollTop = sc; });
-}, 250);
+  rememberRows(); // (song lists keep every row that was loaded, so the page doesn't shrink under you)
+  route({ soft: true }).then(() => { if (Math.abs($('#main').scrollTop - sc) > 1) $('#main').scrollTop = sc; });
+}
 
 // ================= TRACK LIST SECTIONS =================
-const PAGE = 150;
+const PAGE = 60; // song rows drawn at first (more come in, well before you reach the end)
+// How many rows each song list had on screen before a quiet redraw (e.g. after removing a song): the redraw
+// shows at least as many again, so the list doesn't get shorter and the page stays where you were.
+const keepRows = new Map();
+function rememberRows(key) {
+  for (const el of key ? [$(`[data-tsec="${key}"]`)].filter(Boolean) : $$('[data-tsec]')) {
+    const n = el.querySelectorAll(':scope > .rows > .row').length;
+    if (n > PAGE) keepRows.set(el.dataset.tsec, n);
+  }
+}
+// Take a song's row out of a list right away (removed from Liked / a playlist), without redrawing anything
+function dropRow(key, id) {
+  const el = $(`[data-tsec="${key}"]`); if (!el) return false;
+  const rows = [...el.querySelectorAll(':scope > .rows > .row')];
+  const gone = rows.filter(r => r.dataset.id === id);
+  if (!gone.length) return false;
+  gone.forEach(r => r.remove());
+  const ids = (lists.get(key) || []).filter(x => x !== id);
+  lists.set(key, ids);
+  el.querySelectorAll(':scope > .rows > .row').forEach((r, i) => { r.dataset.i = i; });
+  const more = el.querySelector(':scope > [data-more]'); if (more) more.dataset.at = Math.max(0, +more.dataset.at - gone.length);
+  if (nowCtx.list === key) nowCtx.i = -1;
+  markNow();
+  return true;
+}
+// Filters & sort are remembered on this device, per list, so they're still set when you come back
+const FKEEP = ['sort', 'genres', 'years', 'liked', 'offline', 'q', 'from', 'to', 'open'];
+// (only lists that are always the same list: Liked Songs, Songs, Offline and each playlist — not album/artist/genre pages)
+const FREMEMBER = new Set(['liked', 'songs', 'offline', 'pl']);
+const fmemKey = (key, f) => key === 'pl' ? 'pl:' + (f?._id || '') : key;
+let fmem = {}; try { fmem = JSON.parse(localStorage.getItem('bz_filters') || '{}') || {}; } catch { }
+function saveFilters(key) {
+  const f = fstate[key]; if (!f || !FREMEMBER.has(key)) return;
+  const keep = {}; for (const k of FKEEP) if (f[k] !== undefined && f[k] !== '' && !(Array.isArray(f[k]) && !f[k].length) && f[k] !== false) keep[k] = f[k];
+  const mk = fmemKey(key, f);
+  if (Object.keys(keep).length) fmem[mk] = keep; else delete fmem[mk];
+  const ks = Object.keys(fmem); if (ks.length > 60) delete fmem[ks[0]];
+  try { localStorage.setItem('bz_filters', JSON.stringify(fmem)); } catch { }
+}
+const savedFilters = mk => { const m = fmem[mk]; return m ? JSON.parse(JSON.stringify(m)) : null; };
 function tracksSection(key, tracks, opts = {}) {
   sections.set(key, { tracks, opts });
-  fstate[key] = fstate[key] || { sort: opts.defaultSort ?? 'added', open: false };
+  fstate[key] = fstate[key] || { sort: opts.defaultSort ?? 'added', open: false, ...(key !== 'pl' && FREMEMBER.has(key) ? savedFilters(key) || {} : {}) };
   return `<div class="tsec" data-tsec="${key}">${tracksSectionInner(key)}</div>`;
 }
 function tracksSectionInner(key) {
   const { tracks, opts } = sections.get(key);
   const f = fstate[key];
+  if (!opts.noFilter && f.sort === 'popular') popKick(key, tracks);
   const shown = opts.noFilter ? tracks : applyFilters(tracks, f);
   lists.set(key, shown.map(t => t.id));
   const cur = player.current()?.id;
   const head = opts.noFilter ? '' : filterBar(f, tracks, { keepOrder: opts.keepOrder, likedSort: opts.likedSort });
-  const count = !opts.noFilter && shown.length !== tracks.length ? `<div class="muted tiny count">${shown.length} of ${tracks.length} songs</div>` : '';
-  const rows = shown.slice(0, PAGE).map((t, i) => trackRow(t, i, { list: key, playlistId: opts.playlistId, numbered: opts.numbered }, cur)).join('');
-  const more = shown.length > PAGE ? `<div class="more" data-more="${key}" data-at="${PAGE}"></div>` : '';
-  return head + count + `<div class="rows">${rows || '<div class="muted pad">No songs match these filters.</div>'}</div>` + more;
+  const narrowed = !opts.noFilter && shown.length !== tracks.length;
+  const count = narrowed ? `<div class="count-row"><span class="muted tiny count">${shown.length} of ${tracks.length} songs</span>${shown.length ? `<button class="btn sm primary-o mk-pl" data-act="save-filtered" title="Make a new playlist from the songs shown">${icon('plus')}<span>Make a playlist<span class="hide-xs"> of these</span></span></button>` : ''}</div>` : '';
+  // A playlist in its own (custom) order with nothing filtered out: drag the grips to rearrange it, like the queue
+  const grip = !!opts.reorder && canReorder(f) && shown.length > 1;
+  opts.grip = grip;
+  const upto = Math.max(PAGE, keepRows.get(key) || 0); keepRows.delete(key);
+  const rows = shown.slice(0, upto).map((t, i) => trackRow(t, i, { list: key, playlistId: opts.playlistId, numbered: opts.numbered, grip }, cur)).join('');
+  const more = shown.length > upto ? `<div class="more" data-more="${key}" data-at="${upto}"></div>` : '';
+  return head + count + `<div class="rows${grip ? ' reorder' : ''}" ${grip ? `data-reorder="${esc(opts.playlistId)}"` : ''}>${rows || '<div class="muted pad">No songs match these filters.</div>'}</div>` + more;
 }
-function refreshSection(key, keepFocus) {
+// "Most popular": numbers load once from the device (fast), then missing views/likes fill in quietly in the
+// background; the list re-sorts itself at most every few seconds while they arrive.
+setPopularity(yt.popularity);
+let popLoaded = false, popRefreshT = 0, popLastRefresh = 0;
+const popRefresh = () => {
+  clearTimeout(popRefreshT);
+  popRefreshT = setTimeout(() => {
+    if (isTyping() || ($('#main')?.scrollTop || 0) > 1500 || $('.menu, .modal-wrap')) return popRefresh(); // (never re-sort under someone reading far down or using a menu)
+    popLastRefresh = Date.now();
+    for (const [k, f] of Object.entries(fstate)) if (f.sort === 'popular' && sections.has(k) && document.querySelector(`[data-tsec="${k}"]`)) refreshSection(k, true);
+  }, Math.max(400, 4000 - (Date.now() - popLastRefresh)));
+};
+function popKick(key, tracks) {
+  if (!popLoaded) { yt.loadPopularity().then(() => { popLoaded = true; popRefresh(); }); }
+  const ids = tracks.map(t => t.id);
+  (window.requestIdleCallback || (f => setTimeout(f, 300)))(() => yt.wantStats(ids, popRefresh));
+}
+function refreshSection(key, keepFocus, keepPlace = false) {
+  saveFilters(key);
   const el = $(`[data-tsec="${key}"]`); if (!el) return;
+  if (keepPlace) rememberRows(key);
+  const sc = keepPlace ? $('#main').scrollTop : 0;
   const active = document.activeElement?.dataset?.f;
   const pos = document.activeElement?.selectionStart;
   el.innerHTML = tracksSectionInner(key);
+  if (keepPlace && Math.abs($('#main').scrollTop - sc) > 1) $('#main').scrollTop = sc;
   markNow();
   if (keepFocus && active) { const i = el.querySelector(`[data-f="${active}"]`); i?.focus(); try { i.setSelectionRange(pos, pos); } catch { } }
   observeMore();
@@ -4165,12 +6730,97 @@ const moreObs = new IntersectionObserver(entries => {
     const rowsEl = el.previousElementSibling;
     const cur = player.current()?.id;
     const { opts } = sections.get(key) || { opts: {} };
-    rowsEl.insertAdjacentHTML('beforeend', ids.slice(at, at + PAGE).map((id, j) => trackRow(lib.tracks.get(id), at + j, { list: key, playlistId: opts.playlistId }, cur)).join(''));
+    rowsEl.insertAdjacentHTML('beforeend', ids.slice(at, at + PAGE).map((id, j) => trackRow(lib.tracks.get(id), at + j, { list: key, playlistId: opts.playlistId, grip: opts.grip }, cur)).join(''));
     if (at + PAGE >= ids.length) { moreObs.unobserve(el); el.remove(); } else el.dataset.at = at + PAGE;
     markNow();
   }
-}, { rootMargin: '600px' });
+}, { rootMargin: '1400px 0px' });
 function observeMore() { $$('[data-more]').forEach(el => moreObs.observe(el)); }
+
+// ---------- A new playlist from the songs a filter shows (e.g. Liked Songs → Hip-Hop/Rap, 2010–2019) ----------
+function filteredName(key) {
+  const f = fstate[key] || {};
+  const base = { liked: 'Liked', songs: 'Songs', offline: 'Offline' }[key] || (key === 'pl' ? lib.playlists.get(f._id)?.name : '') || (location.hash.startsWith('#/genre/') ? decodeURIComponent(location.hash.split('/')[2] || '') : '') || 'My songs';
+  const [ya, yb] = [+f.from || 0, +f.to || 0];
+  const bits = [...(f.genres || []).slice(0, 2)];
+  if (ya || yb) bits.push(ya && yb ? (ya === yb ? String(ya) : `${ya}–${yb}`) : ya ? `${ya} on` : `up to ${yb}`);
+  if (f.q) bits.push(`"${f.q.slice(0, 24)}"`);
+  if (f.offline) bits.push('offline');
+  if (f.liked && key !== 'liked') bits.push('liked');
+  return (base + (bits.length ? ' · ' + bits.join(' · ') : ' (filtered)')).slice(0, 100);
+}
+async function saveFilteredAsPlaylist(key) {
+  const ids = (lists.get(key) || []).filter(id => lib.tracks.has(id));
+  if (!key || !ids.length) return toast('No songs to put in a playlist');
+  const n = await promptText('New playlist from these songs', filteredName(key), `Name · ${ids.length} song${ids.length > 1 ? 's' : ''}`, 'Create playlist');
+  if (!n) return;
+  const p = await store.createPlaylist(n, ids, { source: key === 'liked' ? 'from Liked Songs' : 'from a filter' });
+  renderSidebarPlaylists();
+  emit('toast', { msg: `Made "${n}" (${ids.length} songs)`, kind: 'ok', action: { label: 'Open', fn: () => { location.hash = '#/playlist/' + p.id; } } });
+}
+
+// ---------- Rearranging a playlist (custom order) ----------
+const canReorder = f => !f.sort && !f.q && !f.genres?.length && !f.years?.length && !f.from && !f.to && !f.liked && !f.offline;
+// The playlist's order changed: keep the page's lists in step without redrawing it
+function plOrderChanged(p, redraw = false) {
+  const sec = sections.get('pl');
+  if (!sec || fstate.pl?._id !== p.id) return;
+  sec.tracks = p.trackIds.map(i => lib.tracks.get(i)).filter(Boolean);
+  if (redraw) { refreshSection('pl'); return; }
+  lists.set('pl', sec.tracks.map(t => t.id));
+  $$('[data-tsec="pl"] .rows > .row').forEach((r, i) => { r.dataset.i = i; });
+  if (nowCtx.list === 'pl') nowCtx.i = -1;
+  markNow();
+}
+let rowDragged = 0;
+function wirePlaylistDrag() {
+  document.addEventListener('pointerdown', e => {
+    const g = e.target.closest?.('.row-grip'); if (!g || e.button > 0) return;
+    const rowEl = g.closest('.row'), rowsEl = rowEl?.closest('.rows[data-reorder]'); if (!rowsEl) return;
+    const p = lib.playlists.get(rowsEl.dataset.reorder); if (!p) return;
+    e.preventDefault(); e.stopPropagation();
+    const fromId = rowEl.dataset.id, from = [...rowsEl.children].indexOf(rowEl);
+    const scroller = $('#main');
+    rowEl.classList.add('dragging'); document.body.classList.add('row-dragging');
+    let lastY = e.clientY, raf = 0, moved = false;
+    const place = () => {
+      // only the neighbours are measured, so long lists stay smooth
+      let prev = rowEl.previousElementSibling, next = rowEl.nextElementSibling;
+      while (prev && lastY < prev.getBoundingClientRect().top + prev.offsetHeight / 2) { rowsEl.insertBefore(rowEl, prev); prev = rowEl.previousElementSibling; moved = true; }
+      while (next && lastY > next.getBoundingClientRect().top + next.offsetHeight / 2) { rowsEl.insertBefore(rowEl, next.nextElementSibling); next = rowEl.nextElementSibling; moved = true; }
+    };
+    const loop = () => {
+      const r = scroller.getBoundingClientRect(), edge = 70;
+      const top = Math.max(r.top, 0) + edge, bot = Math.min(r.bottom, innerHeight - (document.body.classList.contains('has-track') ? 90 : 0)) - edge;
+      if (lastY < top) scroller.scrollTop -= Math.min(18, (top - lastY) / 3 + 2);
+      else if (lastY > bot) scroller.scrollTop += Math.min(18, (lastY - bot) / 3 + 2);
+      place();
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    // (listened for on the window: moving the row in the list drops the grip's pointer capture)
+    const move = ev => { if (ev.pointerId === e.pointerId) { lastY = ev.clientY; if (ev.cancelable) ev.preventDefault(); } };
+    const up = async ev => {
+      if (ev && ev.pointerId !== e.pointerId) return;
+      cancelAnimationFrame(raf);
+      removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
+      rowEl.classList.remove('dragging'); document.body.classList.remove('row-dragging');
+      rowDragged = Date.now();
+      const to = [...rowsEl.children].indexOf(rowEl);
+      if (!moved || to === from) return;
+      // the song now sits just before the next row on screen (or after the previous one)
+      const nextId = rowEl.nextElementSibling?.dataset.id;
+      const ids = p.trackIds.filter(x => x !== fromId);
+      let at = nextId ? ids.indexOf(nextId) : -1;
+      if (at < 0) { const prevId = rowEl.previousElementSibling?.dataset.id; at = prevId ? ids.indexOf(prevId) + 1 : 0; }
+      const before = p.trackIds.slice();
+      await store.moveInPlaylist(p.id, fromId, at);
+      plOrderChanged(p);
+      toastUndo('Moved', async () => { p.trackIds = before; await store.savePlaylist(p, { quiet: true }); plOrderChanged(p, true); });
+    };
+    addEventListener('pointermove', move, { passive: false }); addEventListener('pointerup', up); addEventListener('pointercancel', up);
+  });
+}
 
 // ================= VIEWS =================
 function header(title, sub = '', art = '', actions = '', kind = '') {
@@ -4190,14 +6840,15 @@ async function vHome(_, my) {
   const greet = hr < 5 ? 'Late night vibes' : hr < 12 ? 'Good morning' : hr < 18 ? 'Good afternoon' : 'Good evening';
   if (!all.length) {
     view().innerHTML = `<div class="page home">
-      <section class="home-hero empty-hero"><div class="hh-bg"></div><div class="hh-txt"><div class="kicker">BAZINGA!</div><h1>${greet}, ${esc(profile.username)}</h1>
+      <section class="home-hero empty-hero"><div class="hh-bg"></div>${helpBtn()}<div class="hh-txt"><div class="kicker hh-when"><span data-date>${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}</span><span class="hh-time">${icon('clock')}<time data-clock>${clockText()}</time></span></div><h1>${greet}${profile.username && profile.username !== 'Listener' ? ', ' + esc(profile.username) : ''}</h1>
         <p>Bring in your Spotify, Apple Music or YouTube favourites and play them as music videos or audio.</p>
-        <div class="row-btns"><a class="btn primary" href="#/import">${icon('import')}Import music</a><a class="btn" href="#/search">${icon('search')}Search</a><button class="btn" data-act="voice">${icon('mic')}Ask BAZINGA!</button></div>
-        <p class="tiny muted hh-note">You can import any time from Settings → Import music.</p></div></section></div>`;
+        <div class="row-btns">${bzBtn('primary')}<a class="btn" href="#/search">${icon('search')}Search</a><a class="btn" href="#/import">${icon('import')}Import music</a></div>
+        <p class="tiny muted hh-note">You can import any time from Settings → Import music.${sync.available() && !sync.linked() ? ' Already using BAZINGA! somewhere else? <button class="lnk" data-act="enter-code">Link this device</button>.' : ''}</p></div></section></div>`;
+    startClock();
     return;
   }
   const liked = all.filter(t => t.liked);
-  const recent = [...all].sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0)).slice(0, 12);
+  const recent = all.filter(t => !t.mix || t.liked).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0)).slice(0, 12);
   // Top playlists: the ones you play most, then the newest
   const plays = (await kv.get('plPlays')) || {};
   if (stale(my)) return;
@@ -4210,17 +6861,18 @@ async function vHome(_, my) {
   const collage = [...new Set([cur, ...liked, ...recent].filter(t => t?.artwork).map(t => t.artwork))].slice(0, 4);
   lists.set('recent', recent.map(t => t.id));
   if (cur) lists.set('cont', [cur.id]);
+  const keepNR = $('#new-releases')?.innerHTML || ''; // a quiet redraw keeps the row that's already there (no flash)
   view().innerHTML = `<div class="page home">
-    <section class="home-hero">
+    <section class="home-hero">${helpBtn()}
       <div class="hh-bg" ${heroArt ? `style="background-image:url('${esc(sized(heroArt, 300))}')"` : ''}></div>
       <div class="hh-txt">
-        <div class="kicker">${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}</div>
-        <h1>${greet}, ${esc(profile.username)}</h1>
+        <div class="kicker hh-when"><span data-date>${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}</span><span class="hh-time">${icon('clock')}<time data-clock>${clockText()}</time></span></div>
+        <h1>${greet}${profile.username && profile.username !== 'Listener' ? ', ' + esc(profile.username) : ''}</h1>
         <p>${all.length} songs · ${lib.playlists.size} playlists · ${store.artists().length} artists</p>
         <div class="row-btns">
-          ${liked.length ? `<button class="btn primary" data-act="play-list" data-id="home-liked">${icon('play')}Play Liked Songs</button>` : ''}
-          <button class="btn" data-act="play-list" data-id="home-all" data-shuffle="1">${icon('shuffle')}Shuffle everything</button>
-          <button class="btn glass" data-act="voice">${icon('mic')}Ask BAZINGA!</button>
+          ${bzBtn('primary')}
+          ${liked.length ? `<button class="btn" data-act="play-list" data-id="home-liked">${icon('play')}Play Liked Songs</button>` : ''}
+          ${liked.length ? `<button class="btn" data-act="play-list" data-id="home-liked" data-shuffle="1">${icon('shuffle')}Shuffle Liked Songs</button>` : `<button class="btn" data-act="play-list" data-id="home-all" data-shuffle="1">${icon('shuffle')}Shuffle everything</button>`}
         </div>
       </div>
       ${collage.length >= 2 ? `<div class="hh-collage">${collage.map((src, i) => `<img src="${esc(sized(src, 300))}" alt="" style="--i:${i}" loading="lazy">`).join('')}</div>` : ''}
@@ -4232,7 +6884,7 @@ async function vHome(_, my) {
         ${pls.slice(0, 5).map(p => card({ href: `#/playlist/${p.id}`, img: plCover(p), title: p.name, sub: `${p.trackIds.length} songs`, act: 'play-playlist', id: p.id })).join('')}
         ${!pls.length ? `<button class="card card-new" data-act="new-playlist"><div class="card-art"><div class="cover noimg new-pl">${icon('plus')}</div></div><div class="card-t">New playlist</div><div class="card-s">Make your own mix</div></button>` : ''}
       </div></section>
-    <section id="new-releases" class="shelf-sec"></section>
+    <section id="new-releases" class="shelf-sec">${keepNR}</section>
     <section class="home-recent"><div class="sec-h"><h2>Recently added</h2><a href="#/library/songs" class="lnk">See all</a></div>
       <div class="rows two">${recent.map((t, i) => trackRow(t, i, { list: 'recent' })).join('')}</div></section>
     <section class="shelf-sec"><div class="sec-h"><h2>Your artists</h2><a href="#/library/artists" class="lnk">See all</a></div>
@@ -4243,44 +6895,99 @@ async function vHome(_, my) {
   lists.set('home-liked', liked.sort((a, b) => (b.likedAt || 0) - (a.likedAt || 0)).map(t => t.id));
   lists.set('home-all', all.map(t => t.id));
   fillArtistPics();
+  startClock();
   newReleases(my);
 }
 
 // "Jump back in" — kept in sync with the player instantly (no page reload)
-const jumpBtn = () => `${icon(P.playing || P.loading ? 'pause' : 'play')}<span>${P.playing || P.loading ? 'Pause' : 'Resume'}</span>`;
-const jumpInner = t => `<div class="jump-art" data-jid="${esc(t.id)}">${cover(t.artwork, t.title)}</div><div class="jump-txt"><div class="kicker">Jump back in</div><h2>${esc(displayTitle(t))}</h2><p>${esc(t.artist)}</p>
-  <div class="row-btns"><button class="btn primary" data-p-ext="toggle" id="jump-toggle">${jumpBtn()}</button><button class="btn" data-p-ext="open">${icon('expand')}<span>Full screen</span></button></div></div>`;
+// The BAZINGA! button: one tap builds a fresh mix of new songs from your top artists and genres
+// The bolt is drawn right in the page (no picture file), so it's there instantly every time Home opens —
+// no loading, no flicker — and it follows the theme colour.
+// Always the classic Volt yellow bolt, whatever the theme colour.
+const BOLT_SVG = `<svg class="bz-bolt" viewBox="0 0 24 24" aria-hidden="true"><path d="M11.4 1.2h6.8l-5.1 7.9h5.6L6.2 22.8l3.6-10H5.1z" fill="#ffd60a" stroke="#000" stroke-width="1.6" stroke-linejoin="round"/><path d="M11.4 1.2h1.9L8.2 11.1H6.4z" fill="#fff"/><path d="M18.7 9.1 6.2 22.8l1.2-3.4 9.3-10.3z" fill="#ff9500"/><path d="M11.4 1.2h6.8l-5.1 7.9h5.6L6.2 22.8l3.6-10H5.1z" fill="none" stroke="#000" stroke-width="1.6" stroke-linejoin="round"/></svg>`;
+const bzBtn = (cls = '') => `<button class="btn bz-btn ${cls}" data-act="bz-mix" aria-label="BAZINGA! Make me a fresh mix">${BOLT_SVG}BAZINGA!</button>`;
+const jumpBtn = (on = player.isOn()) => `${icon(on ? 'pause' : 'play')}<span>${on ? 'Pause' : 'Resume'}</span>`;
+const jumpInner = t => `<div class="jump-art" data-jid="${esc(t.id)}">${cover(t.artwork, t.title)}</div><div class="jump-txt"><div class="kicker">Jump back in</div><h2 class="tclamp">${esc(displayTitle(t))}</h2><p>${esc(t.artist)}</p>
+  <div class="row-btns"><button class="btn primary" data-p-ext="toggle" id="jump-toggle" data-on="${player.isOn() ? 1 : 0}">${jumpBtn()}</button><button class="btn" data-p-ext="open">${icon('expand')}<span>Full screen</span></button></div></div>`;
 function updateJump() {
   const box = $('#jump'); if (!box) return;
   const t = player.current(); if (!t) return;
   const art = box.querySelector('.jump-art');
   if (art?.dataset.jid !== t.id || (t.artwork && !art.querySelector('img'))) { box.innerHTML = jumpInner(t); return; }
-  const b = $('#jump-toggle'); if (b) { const want = jumpBtn(); if (b.innerHTML !== want) b.innerHTML = want; }
+  const b = $('#jump-toggle'), on = player.isOn() ? '1' : '0';
+  if (b && b.dataset.on !== on) { b.dataset.on = on; b.innerHTML = jumpBtn(on === '1'); }
 }
 
 // "New from your artists": latest releases by the artists you listen to most.
 // Cached for 12 hours; uses only a handful of lookups, paced by the rate limiter.
+const releaseCard = a => {
+  const days = a.releaseDate ? Math.round((Date.now() - Date.parse(a.releaseDate)) / 864e5) : 999;
+  const when = days < 0 ? 'Coming soon' : days < 1 ? 'Today' : days < 7 ? `${days} day${days > 1 ? 's' : ''} ago` : days < 60 ? `${Math.round(days / 7)} weeks ago` : (a.year || '');
+  return `<a class="card" href="#/album/it/${a.itunesAlbumId}" data-itid="${a.itunesAlbumId}"><div class="card-art">${cover(a.artwork, a.title)}${days <= 30 ? '<span class="new-badge">NEW</span>' : ''}${albumSaveBtn(a)}<button class="fab-play" data-act="play-it-album" data-id="${a.itunesAlbumId}" aria-label="Play">${icon('play')}</button></div>
+    <div class="card-t">${esc(a.title.replace(/ - (Single|EP)$/, ''))}</div><div class="card-s">${esc(a.artist)} · ${/ - Single$/.test(a.title) ? 'Single' : / - EP$/.test(a.title) ? 'EP' : 'Album'} · ${when}</div></a>`;
+};
+const NR_SHELF = 10, NR_PAGE = 25;
+// "New from your top artists": newest albums, EPs and singles from the artists you have the most songs by.
+// Home shows 10 in a sideways-scrolling row; "See more" opens the full list, 25 at a time.
+// Your top 6 artists are looked up first (quick), the next 14 quietly in the background. Cached for 12 hours.
 async function newReleases(my) {
-  const box = $('#new-releases'); if (!box) return;
-  const head = `<div class="sec-h"><h2>New from your top artists</h2></div>`;
+  if (!$('#new-releases')) return;
+  // (the box is looked up each time, never kept: the release lookups can wait minutes behind background
+  //  work, and holding on to the box would keep every old Home page in memory until they finish)
   const render = items => {
-    if (stale(my) || !$('#new-releases')) return;
+    const box = $('#new-releases');
+    if (stale(my) || !box) return;
     if (!items.length) { box.innerHTML = ''; return; }
-    box.innerHTML = head + `<div class="shelf">${items.map(a => {
-      const days = a.releaseDate ? Math.round((Date.now() - Date.parse(a.releaseDate)) / 864e5) : 999;
-      const when = days < 0 ? 'Coming soon' : days < 1 ? 'Today' : days < 7 ? `${days} day${days > 1 ? 's' : ''} ago` : days < 60 ? `${Math.round(days / 7)} weeks ago` : (a.year || '');
-      return `<a class="card" href="#/album/it/${a.itunesAlbumId}"><div class="card-art">${cover(a.artwork, a.title)}${days <= 30 ? '<span class="new-badge">NEW</span>' : ''}<button class="fab-play" data-act="play-it-album" data-id="${a.itunesAlbumId}" aria-label="Play">${icon('play')}</button></div>
-        <div class="card-t">${esc(a.title.replace(/ - (Single|EP)$/, ''))}</div><div class="card-s">${esc(a.artist)} · ${/ - Single$/.test(a.title) ? 'Single' : / - EP$/.test(a.title) ? 'EP' : 'Album'} · ${when}</div></a>`;
-    }).join('')}</div>`;
+    box.innerHTML = `<div class="sec-h"><h2>New from your top artists</h2><a href="#/new" class="lnk">See more</a></div>
+      <div class="shelf">${items.slice(0, NR_SHELF).map(releaseCard).join('')}</div>`;
   };
-  // Your top artists = the ones with the most songs in your library, #1 first
-  const top = store.artists().sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)).slice(0, 6);
-  const sig = 'v2|' + top.map(a => a.key).join('|');
+  const items = await loadNewReleases({ onUpdate: render, skeleton: () => { const box = $('#new-releases'); if (!stale(my) && box) box.innerHTML = `<div class="sec-h"><h2>New from your top artists</h2></div><div class="shelf">${'<div class="card skel"><div class="card-art"><div class="cover"></div></div><div class="card-t"></div><div class="card-s"></div></div>'.repeat(6)}</div>`; } });
+  render(items);
+  warmReleases(items.slice(0, 3));
+}
+// Tapping play on a release should start right away: the first few releases' song lists are fetched
+// quietly once the row is on screen, and a card you touch / rest on also gets its first song looked up
+// on YouTube. (Both are remembered, so the tap itself only has to start the video.)
+const itAlbumWarm = new Map();
+function warmItAlbum(itId, firstSong = false) {
+  if (!itId || !navigator.onLine) return Promise.resolve(null);
+  let p = itAlbumWarm.get(itId);
+  if (!p) {
+    p = meta.albumTracks(itId).then(r => r.tracks.map(t => lib.tracks.get(t.id) || store.remember(t))).catch(() => { itAlbumWarm.delete(itId); return null; });
+    itAlbumWarm.set(itId, p);
+    if (itAlbumWarm.size > 60) itAlbumWarm.delete(itAlbumWarm.keys().next().value);
+  }
+  if (firstSong) p.then(ts => { if (ts?.[0]) player.prefetch(ts[0].id); });
+  return p;
+}
+function warmReleases(items) {
+  (window.requestIdleCallback || (f => setTimeout(f, 800)))(() => items.forEach((a, i) => setTimeout(() => warmItAlbum(a.itunesAlbumId, i === 0), 400 + i * 700)));
+}
+const todayKey = () => new Date().toDateString();
+// One card per release: Apple lists the clean and explicit versions (and deluxe / single editions of the
+// same title) as separate albums. The newest of them stays.
+const relTitle = t => norm(String(t || '').replace(/\s+-\s+(Single|EP)$/i, '').replace(/[\(\[][^\)\]]*(clean|explicit|deluxe|expanded|edition|version|remaster|bonus)[^\)\]]*[\)\]]/ig, ''));
+function dedupeReleases(items) {
+  const seen = new Set(), out = [];
+  for (const a of [...items].sort((x, y) => (y.releaseDate || '').localeCompare(x.releaseDate || ''))) {
+    const k = norm(mainArtist(a.artist)) + '|' + relTitle(a.title);
+    if (seen.has(k) || seen.has('id' + a.itunesAlbumId)) continue;
+    seen.add(k); seen.add('id' + a.itunesAlbumId); out.push(a);
+  }
+  // back in the original order (your #1 artist first)
+  const keep = new Set(out);
+  return items.filter(a => keep.has(a));
+}
+async function loadNewReleases({ onUpdate = () => { }, skeleton = () => { } } = {}) {
+  const top = store.artists().sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)).slice(0, 20);
+  const sig = 'v4|' + top.map(a => a.key).join('|');
   const c = await kv.get('newReleases');
-  if (c?.items?.length && c.sig === sig) render(c.items);
-  if (c && c.sig === sig && Date.now() - c.ts < 12 * 36e5) return;
-  if (!navigator.onLine || !top.length) return;
-  if (!(c?.items?.length && c.sig === sig)) box.innerHTML = head + `<div class="shelf">${'<div class="card skel"><div class="card-art"><div class="cover"></div></div><div class="card-t"></div><div class="card-s"></div></div>'.repeat(6)}</div>`;
+  const fresh = c?.items?.length && c.sig === sig;
+  if (fresh) onUpdate(dedupeReleases(c.items));
+  // Looked up again every day (a new calendar day, or 12 hours, whichever comes first)
+  if (c && c.sig === sig && c.day === todayKey() && Date.now() - c.ts < 12 * 36e5) return dedupeReleases(c.items || []);
+  if (!navigator.onLine || !top.length) return fresh ? c.items : [];
+  if (!fresh) skeleton();
   const have = new Set([...lib.albums.values()].map(a => a.itunesAlbumId));
   const yearAgo = new Date(Date.now() - 365 * 864e5).toISOString().slice(0, 10);
   const byRank = new Map(), seen = new Set();
@@ -4289,47 +6996,299 @@ async function newReleases(my) {
     const out = [];
     for (let r = 0; r < top.length; r++) {
       const rel = (byRank.get(r) || []).filter(a => a.itunesAlbumId && !have.has(a.itunesAlbumId)).sort((a, b) => (b.releaseDate || '').localeCompare(a.releaseDate || ''));
-      const fresh = rel.filter(a => (a.releaseDate || '') >= yearAgo);
-      out.push(...(fresh.length ? fresh.slice(0, r === 0 ? 5 : 3) : rel.slice(0, r === 0 ? 2 : 1)));
+      const recent = rel.filter(a => (a.releaseDate || '') >= yearAgo);
+      out.push(...(recent.length ? recent.slice(0, 6) : rel.slice(0, 2)));
     }
-    return out.slice(0, 16);
+    return dedupeReleases(out);
   };
-  let shown = !!(c?.items?.length && c.sig === sig);
-  const take = async (a, rank) => {
+  const take = async (a, rank, o) => {
     try {
-      const id = a.itunesArtistId || await meta.findArtistId(a.name);
+      const id = a.itunesArtistId || await meta.findArtistId(a.name, o);
       if (!id) return;
       const rel = [];
-      for (const al of await meta.artistLatest(id)) if (!seen.has(al.itunesAlbumId)) { seen.add(al.itunesAlbumId); rel.push(al); }
+      // (fresh: a new day always asks Apple again instead of using yesterday's answer)
+      for (const al of await meta.artistLatest(id, { ...o, ttl: 6 * 36e5 })) if (!seen.has(al.itunesAlbumId)) { seen.add(al.itunesAlbumId); rel.push(al); }
       byRank.set(rank, rel);
-      if (!shown && rank === 0) { const items = pickItems(); if (items.length) { render(items); shown = true; } }
+      if (!fresh && rank === 0) { const items = pickItems(); if (items.length) onUpdate(items); }
     } catch { }
   };
-  await Promise.all(top.map(take));
-  const items = pickItems();
-  await kv.set('newReleases', { ts: Date.now(), sig, items });
-  render(items);
+  await Promise.all(top.slice(0, 6).map((a, i) => take(a, i)));
+  let items = pickItems();
+  if (items.length) onUpdate(items);
+  await Promise.all(top.slice(6).map((a, i) => take(a, i + 6, { bg: true })));
+  items = pickItems();
+  await kv.set('newReleases', { ts: Date.now(), day: todayKey(), sig, items });
+  onUpdate(items);
+  return items;
+}
+// Full list page (See more): 25 at a time, "Show more" until the end
+async function vNewReleases(_, my) {
+  let items = [], shown = NR_PAGE;
+  const draw = () => {
+    if (stale(my)) return;
+    const left = items.length - shown;
+    view().innerHTML = `<div class="page"><h1 class="page-h">New from your top artists</h1>
+      <p class="muted">The latest albums, EPs and singles from the artists you listen to most.</p>
+      ${items.length ? `<div class="cards">${items.slice(0, shown).map(releaseCard).join('')}</div>
+        ${left > 0 ? `<div class="more-wrap"><button class="more-btn" id="nr-more">Show more <small>${left} more</small></button></div>` : ''}`
+      : empty('Nothing new yet', 'New releases from your top artists show up here.')}</div>`;
+    const b = $('#nr-more'); if (b) b.onclick = () => { const y = $('#main').scrollTop; shown += NR_PAGE; draw(); $('#main').scrollTop = y; };
+  };
+  // Shows what's ready straight away; more appears as the rest of your artists are looked up
+  const update = v => { if (v.length === items.length && items.length) return; items = v; const y = $('#main').scrollTop; draw(); $('#main').scrollTop = y; };
+  const got = await loadNewReleases({ onUpdate: update });
+  update(got); if (!got.length && !items.length) draw();
+}
+
+// ================= BAZINGA! MIX =================
+// One tap: a fresh playlist of songs you don't have yet from your top 50 artists (your #1 artist first,
+// taking turns), then today's top songs in your favourite genres. Built for a fast start: the first few
+// artists are fetched together and the music starts as soon as there's something to play; the rest of
+// the mix keeps filling in behind it (queue + playlist).
+const MIX_GENRES = ['Hip-Hop/Rap', 'Pop', 'R&B', 'Afrobeats', 'Rock', 'Electronic', 'Latin', 'Country', 'Soul', 'Reggae', 'Jazz', 'Gospel', 'K-Pop', 'Classical', 'Metal', 'Folk', 'Blues'];
+const mixPlaylist = async () => { const id = await kv.get('mixPl'); return id && lib.playlists.get(id); };
+// Earlier versions saved every mix as a "BAZINGA! Mix" playlist automatically. Remove that one (only if
+// it's still the untouched auto-made playlist); songs the user liked or put in other playlists stay.
+async function retireAutoMix() {
+  const pl = await mixPlaylist();
+  if (pl && pl.mix && pl.name === 'BAZINGA! Mix') await store.deletePlaylist(pl.id);
+  if (await kv.get('mixPl')) await kv.del('mixPl');
+}
+// Songs that are only in the library because an earlier mix put them there
+const isMixOnly = (t, mixId) => t.mix && !t.liked && ![...lib.playlists.values()].some(p => p.id !== mixId && p.trackIds.includes(t.id));
+function libraryTaste(mixId) {
+  const own = store.saved().filter(t => !isMixOnly(t, mixId));
+  const am = new Map(), gm = new Map();
+  for (const t of own) {
+    const a = mainArtist(t.artist), k = norm(a);
+    if (k) { const e = am.get(k) || { name: a, n: 0 }; e.n += t.liked ? 2 : 1; am.set(k, e); }
+    const g = genreOf(t); if (g) gm.set(g, (gm.get(g) || 0) + 1);
+  }
+  return {
+    artists: [...am.values()].sort((a, b) => b.n - a.n).map(a => a.name),
+    genres: [...gm.entries()].sort((a, b) => b[1] - a[1]).map(x => x[0]),
+    have: new Set(own.map(t => t.id)), haveTitles: new Set(own.map(t => norm(t.title) + '|' + norm(mainArtist(t.artist))))
+  };
+}
+function mixOverlay() {
+  $('#mix-ov')?.remove();
+  const el = document.createElement('div');
+  el.id = 'mix-ov'; el.setAttribute('role', 'status'); el.setAttribute('aria-live', 'polite');
+  el.innerHTML = `<div class="mo-bg" aria-hidden="true"><i></i><i></i><i></i></div><div class="mo-arts" aria-hidden="true"></div>
+    <div class="mo-core"><div class="mo-orb"><span></span><span></span><span></span><img src="${logoSrc('icon-512')}" alt=""></div>
+    <h2 class="wordmark">BAZINGA!</h2><p class="mo-step">Reading your vibe…</p><div class="mo-bar"><i></i></div></div>
+    <button class="ib mo-x" type="button" aria-label="Cancel">${icon('close')}</button>`;
+  document.body.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('on'));
+  let arts = 0;
+  const api = {
+    cancelled: false,
+    step(t, pct) { const s = el.querySelector('.mo-step'); if (s && s.textContent !== t) { s.textContent = t; s.classList.remove('in'); void s.offsetWidth; s.classList.add('in'); } if (pct != null) el.querySelector('.mo-bar i').style.width = Math.min(100, pct) + '%'; },
+    art(src) {
+      if (!src || arts >= 8) return;
+      const i = arts++, img = new Image(); img.alt = ''; img.src = sized(src, 300); img.style.setProperty('--i', i);
+      // covers float around the edges, never over the bolt in the middle
+      const spots = [[6, 10], [74, 8], [10, 66], [76, 64], [40, 4], [42, 78], [2, 38], [82, 36]];
+      img.style.left = spots[i][0] + '%'; img.style.top = spots[i][1] + '%';
+      img.onload = () => el.querySelector('.mo-arts')?.appendChild(img);
+    },
+    close() { el.classList.remove('on'); el.classList.add('out'); setTimeout(() => el.remove(), 450); }
+  };
+  el.querySelector('.mo-x').onclick = () => { api.cancelled = true; api.close(); };
+  return api;
+}
+// First time, with no music yet: pick favourite genres, then favourite artists in them
+async function tastePicker() {
+  let genres = [], artists = [];
+  return modal(`<div class="taste"><div class="taste-step" data-s="1">
+      <div class="taste-ic"><img src="${logoSrc()}" alt=""></div>
+      <h3>What do you love listening to?</h3><p class="muted">Pick as many genres as you like. Your BAZINGA! mix starts here.</p>
+      <div class="chips taste-genres">${MIX_GENRES.map(g => `<button type="button" class="chip" data-g="${esc(g)}" aria-pressed="false" style="--c:${genreColor(g)}">${esc(g)}</button>`).join('')}</div>
+      <div class="modal-actions center"><button type="button" class="btn primary" data-next disabled>Next ${icon('play')}</button></div></div>
+    <div class="taste-step" data-s="2" hidden>
+      <h3>Now your favorite artists</h3><p class="muted">Top artists in the genres you picked. Choose any you like, or skip.</p>
+      <div class="taste-artists"></div>
+      <div class="modal-actions center"><button type="button" class="btn ghost" data-back>Back</button><button type="button" class="btn primary" data-go>${icon('sparkle')}Make my mix</button></div></div></div>`, {
+    wide: true,
+    onMount: (m, close) => {
+      m.classList.add('taste-modal');
+      const s1 = m.querySelector('[data-s="1"]'), s2 = m.querySelector('[data-s="2"]'), next = m.querySelector('[data-next]');
+      m.querySelector('.taste-genres').onclick = e => {
+        const b = e.target.closest('[data-g]'); if (!b) return;
+        const g = b.dataset.g, on = !genres.includes(g);
+        genres = on ? [...genres, g] : genres.filter(x => x !== g);
+        b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); next.disabled = !genres.length;
+      };
+      next.onclick = async () => {
+        s1.hidden = true; s2.hidden = false;
+        const box = m.querySelector('.taste-artists');
+        box.innerHTML = genres.map(g => `<div class="ta-group"><div class="fp-h">${esc(g)}</div><div class="ta-row" data-genre="${esc(g)}">${loader('', 'sm inline')}</div></div>`).join('');
+        await Promise.all(genres.map(async g => {
+          const list = await meta.deezerGenreArtists(g, 10).catch(() => []);
+          const row = box.querySelector(`[data-genre="${CSS.escape(g)}"]`); if (!row) return;
+          row.innerHTML = list.length ? list.map(a => `<button type="button" class="ta ${artists.includes(a.name) ? 'on' : ''}" data-a="${esc(a.name)}" aria-pressed="${artists.includes(a.name)}">${cover(a.picture, a.name, 'round')}<span>${esc(a.name)}</span><i>${icon('check')}</i></button>`).join('')
+            : '<span class="muted tiny">Couldn\'t load artists for this one, but its top songs still go in your mix.</span>';
+        }));
+      };
+      m.querySelector('.taste-artists').onclick = e => {
+        const b = e.target.closest('[data-a]'); if (!b) return;
+        const a = b.dataset.a, on = !artists.includes(a);
+        artists = on ? [...artists, a] : artists.filter(x => x !== a);
+        $$(`.ta[data-a="${CSS.escape(a)}"]`, m).forEach(x => { x.classList.toggle('on', on); x.setAttribute('aria-pressed', on); });
+      };
+      m.querySelector('[data-back]').onclick = () => { s2.hidden = true; s1.hidden = false; };
+      m.querySelector('[data-go]').onclick = () => close({ genres, artists });
+    }
+  });
+}
+let mixBusy = false;
+async function bazingaMix() {
+  if (mixBusy) return;
+  if (!navigator.onLine) return toast('Your BAZINGA! mix needs an internet connection', 'err');
+  const oldPl = await mixPlaylist();
+  const lt = libraryTaste(oldPl?.id);
+  const saved = (await kv.get('taste')) || {};
+  if (lt.artists.length < 3 && !saved.artists?.length && !saved.genres?.length) {
+    const picked = await tastePicker();
+    if (!picked?.genres?.length) return;
+    Object.assign(saved, picked, { at: Date.now() }); await kv.set('taste', saved);
+  }
+  mixBusy = true;
+  const ov = mixOverlay();
+  try {
+    const uniq = a => [...new Map(a.filter(Boolean).map(x => [norm(x), x])).values()];
+    const libFirst = lt.artists.length >= 3;
+    const artists = uniq(libFirst ? [...lt.artists.slice(0, 50), ...(saved.artists || [])] : [...(saved.artists || []), ...lt.artists]).slice(0, 50);
+    const genres = uniq([...(saved.genres || []), ...lt.genres]).filter(g => MIX_GENRES.includes(g)).slice(0, 5);
+    const per = artists.length > 30 ? 2 : artists.length > 12 ? 3 : 5;
+    const seen = new Set(), seenTitle = new Set();
+    const fresh = s => {
+      const k = norm(s.title) + '|' + norm(mainArtist(s.artist));
+      if (!s.title || !s.artist || lt.have.has(s.id) || lt.haveTitles.has(k) || seen.has(s.id) || seenTitle.has(k)) return false;
+      if (/\b(karaoke|instrumental|8d audio|sped up|slowed)\b/i.test(s.title)) return false;
+      seen.add(s.id); seenTitle.add(k); return true;
+    };
+    // a little shuffle inside each artist's top songs, so every mix feels new
+    const jiggle = list => list.map((x, i) => [x, i + Math.random() * 4]).sort((a, b) => a[1] - b[1]).map(x => x[0]);
+    const picks = new Array(artists.length).fill(null);
+    const fetchArtist = async i => {
+      if (ov.cancelled) return;
+      const top = await meta.withTimeout(meta.deezerArtistTop(artists[i], 12).catch(() => []), 6000, []);
+      picks[i] = jiggle(top).filter(fresh).slice(0, per);
+      if (picks[i][0]?.artwork) ov.art(picks[i][0].artwork);
+    };
+    const roundRobin = () => { const out = [], max = Math.max(0, ...picks.map(p => p?.length || 0)); for (let r = 0; r < max; r++) for (const p of picks) if (p?.[r]) out.push(p[r]); return out; };
+    // The mix only lives in the queue (kept across refreshes) — nothing goes into the library or a
+    // playlist unless the user saves it (+ in the queue card) or likes a song.
+    const mixTracks = [];
+    const save = async list => { const out = list.map(t => lib.tracks.get(t.id) || store.remember({ ...t, mix: 1 })); mixTracks.push(...list.map(t => ({ ...t, mix: 1 }))); await kv.set('mixTracks', mixTracks.slice(-300)); return out; };
+
+    // 1) Fast start: your top few artists at once
+    ov.step(artists.length ? `Digging into ${artists[0]}…` : 'Finding the hottest songs in your genres…', 12);
+    const first = Math.min(6, artists.length);
+    await Promise.all([...Array(first).keys()].map(fetchArtist));
+    if (ov.cancelled) return;
+    let startList = roundRobin();
+    let genreSongs = null;
+    const fetchGenres = async () => {
+      const lists = await Promise.all(genres.map(g => meta.withTimeout(meta.deezerGenreTop(g, 30).catch(() => []), 7000, [])));
+      const out = [], n = Math.max(0, ...lists.map(l => l.length));
+      for (let r = 0; r < n && out.length < 45; r++) for (const l of lists) if (l[r] && fresh(l[r])) out.push(l[r]);
+      return out;
+    };
+    if (startList.length < 3) {
+      ov.step('Mixing in the top songs from your genres…', 40);
+      genreSongs = await fetchGenres();
+      if (ov.cancelled) return;
+      startList = [...startList, ...genreSongs.splice(0, 8)];
+    }
+    if (!startList.length) { ov.close(); return toast('Couldn\'t build a mix right now. Try again in a moment', 'err'); }
+    ov.step('Your mix is ready. Here we go ⚡', 70);
+    const firstSaved = await save(startList);
+    const startIds = firstSaved.map(t => t.id);
+    player.prefetch(startIds[0]);
+    nowCtx = { list: null };
+    player.playList(startIds, 0, { shuffle: false, origin: 'mix' });
+    // Keep the overlay up until the music actually starts (or a few seconds pass)
+    const t0 = Date.now();
+    const waitStart = setInterval(() => { if (ov.cancelled || P.playing || P.needsTap || P.error || Date.now() - t0 > 9000) { clearInterval(waitStart); ov.step('Enjoy ⚡', 100); setTimeout(() => ov.close(), 250); } }, 200);
+
+    // 2) The rest of your top artists, then your genres, filled in behind the music
+    const rest = [...Array(artists.length).keys()].slice(first);
+    const queue = rest.slice();
+    await Promise.all([...Array(Math.min(5, queue.length)).keys()].map(async () => { while (queue.length) await fetchArtist(queue.shift()); }));
+    if (!genreSongs) genreSongs = await fetchGenres();
+    const already = new Set(startIds);
+    const more = [...roundRobin().filter(t => !already.has(t.id)).slice(0, 110), ...genreSongs].slice(0, 150);
+    if (!more.length) return;
+    const moreSaved = await save(more);
+    const all = [...startIds, ...moreSaved.map(t => t.id)];
+    // still playing the mix? add the rest to the queue
+    if (P.queue.some(q => q.id === startIds[0])) player.appendToQueue(moreSaved.map(t => t.id));
+    toast(`Your BAZINGA! mix: ${all.length} songs ⚡ Tap + in the queue to save it as a playlist`, 'ok');
+  } catch (e) { console.warn(e); ov.close(); toast('Couldn\'t build a mix right now. Try again in a moment', 'err'); }
+  finally { mixBusy = false; }
 }
 
 // Artist card with a real artist photo (loaded lazily from Deezer, cached on the device)
+// Artist photo block: shows the remembered photo straight away; otherwise the library cover until
+// the photo is found (then it's swapped in only once fully loaded, so nothing flashes).
+function apic(name, fallback, cls, wrapCls = '') {
+  const pic = meta.artistPictureNow(name);
+  if (pic) return `<div class="${wrapCls}">${cover(pic, name, cls)}</div>`;
+  return `<div class="${wrapCls}" data-apic="${esc(name)}" data-cls="${esc(cls)}">${cover(fallback, name, cls)}</div>`;
+}
+function swapPic(el, pic) {
+  if (!pic || !el.isConnected) return;
+  const img = new Image(); img.decoding = 'async';
+  const px = /hero/.test(el.dataset.cls || '') ? 600 : /\bsm\b/.test(el.dataset.cls || '') ? 64 : 200;
+  img.src = sized(pic, px);
+  const put = () => { if (el.isConnected) { el.innerHTML = cover(pic, el.dataset.apic, el.dataset.cls || 'round'); el.removeAttribute('data-apic'); } };
+  (img.decode ? img.decode() : Promise.resolve()).then(put, put);
+}
 function artistCard(name, fallback, sub) {
-  return `<a class="card" href="#/artist/${encodeURIComponent(name)}"><div class="card-art round" data-apic="${esc(name)}">${cover(fallback, name, 'round')}</div>
+  return `<a class="card" href="#/artist/${encodeURIComponent(name)}">${apic(name, fallback, 'round', 'card-art round')}
     <div class="card-t">${esc(name)}</div><div class="card-s">${esc(sub || '')}</div></a>`;
 }
 const apicObs = 'IntersectionObserver' in window ? new IntersectionObserver(entries => {
   for (const e of entries) {
     if (!e.isIntersecting) continue;
     const el = e.target; apicObs.unobserve(el);
-    meta.artistPicture(el.dataset.apic).then(pic => {
-      if (pic && el.isConnected) el.innerHTML = cover(pic, el.dataset.apic, el.dataset.cls || 'round');
-    });
+    meta.artistPicture(el.dataset.apic).then(pic => swapPic(el, pic));
   }
-}, { rootMargin: '300px' }) : null;
+}, { rootMargin: '600px' }) : null;
 function fillArtistPics(root = document) { if (apicObs) root.querySelectorAll('[data-apic]').forEach(el => apicObs.observe(el)); }
 
 function genreColor(g) { let h = 7; for (const c of g) h = (h * 33 + c.charCodeAt(0)) % 360; return `hsl(${h} 70% 42%)`; }
-const plCover = p => p.image || (p.trackIds.map(id => lib.tracks.get(id)?.artwork).find(Boolean) || '');
+const plCover = p => { if (p.image) return p.image; for (const id of p.trackIds) { const a = lib.tracks.get(id)?.artwork; if (a) return a; } return ''; }; // (stops at the first cover)
 const albumCard = a => card({ href: albumHref(a), img: a.artwork, title: a.title, sub: [a.year, a.artist].filter(Boolean).join(' · '), act: 'play-album', id: a.id });
+// Save an album straight from any album list (a coloured + on the cover, like the play button) — only on albums you haven't saved yet
+function albumSaved(a) {
+  if (!a) return false;
+  if (lib.albums.has(a.id || albumKey(a.artist, a.title))) return true;
+  if (!a.itunesAlbumId) return false;
+  for (const x of lib.albums.values()) if (x.itunesAlbumId && String(x.itunesAlbumId) === String(a.itunesAlbumId)) return true;
+  return false;
+}
+const albumSaveBtn = a => albumSaved(a) ? '' : `<button class="fab-save" data-act="save-card-album" ${a.itunesAlbumId ? `data-it="${esc(a.itunesAlbumId)}"` : ''} data-artist="${esc(a.artist || '')}" data-title="${esc(a.title || '')}" aria-label="Save album" title="Save album">${icon('plus')}</button>`;
+async function saveCardAlbum(btn) {
+  if (btn.classList.contains('busy') || btn.classList.contains('done')) return;
+  btn.classList.add('busy');
+  try {
+    let itId = btn.dataset.it;
+    if (!itId) itId = (await meta.findAlbum(btn.dataset.artist, btn.dataset.title).catch(() => null))?.itunesAlbumId;
+    if (!itId) throw new Error('Couldn\'t find the full album');
+    const { album, tracks } = await meta.albumTracks(itId);
+    if (!album || !tracks.length) throw new Error('Couldn\'t load that album right now');
+    if (albumSaved(album)) { btn.remove(); return toast('Already in your albums'); }
+    btn.classList.remove('busy'); btn.classList.add('done'); btn.innerHTML = icon('check'); btn.setAttribute('aria-label', 'Saved');
+    const saved = await store.saveAlbum(album, tracks.map(x => lib.tracks.get(x.id) ? { ...x, ...stripTransient(lib.tracks.get(x.id)) } : stripTransient(x)));
+    toastUndo(`Saved "${album.title}" to your albums`, async () => { await store.removeAlbum(saved.id); toast('Album removed'); });
+  } catch (err) {
+    btn.classList.remove('busy');
+    toast(err.message || 'Couldn\'t save that album', 'err');
+  }
+}
 const albumHref = a => lib.albums.has(a.id) || !a.itunesAlbumId ? `#/album/${encodeURIComponent(a.id)}` : `#/album/it/${a.itunesAlbumId}`;
 
 // ---------- GENRE ----------
@@ -4341,9 +7300,9 @@ async function vGenre([g]) {
 }
 
 // ---------- LIBRARY ----------
-async function vLibrary([tab = 'songs']) {
+async function vLibrary([tab = 'liked']) {
   const all = store.saved();
-  const tabs = [['songs', 'Songs', all.length], ['liked', 'Liked', all.filter(t => t.liked).length], ['playlists', 'Playlists', lib.playlists.size], ['albums', 'Albums', lib.albums.size + store.implicitAlbums().length], ['artists', 'Artists', store.artists().length]];
+  const tabs = [['liked', 'Liked', all.filter(t => t.liked).length], ['songs', 'Songs', all.length], ['playlists', 'Playlists', lib.playlists.size], ['albums', 'Albums', lib.albums.size + store.implicitAlbums().length], ['artists', 'Artists', store.artists().length]];
   let body = '';
   if (tab === 'songs' || tab === 'liked') {
     const tracks = tab === 'liked' ? all.filter(t => t.liked) : all;
@@ -4351,7 +7310,7 @@ async function vLibrary([tab = 'songs']) {
       : empty(tab === 'liked' ? 'No liked songs yet' : 'No songs yet', 'Tap the heart on any song, or import your Spotify Liked Songs.', `<a class="btn primary" href="#/import">${icon('import')}Import</a>`);
   } else if (tab === 'playlists') {
     const pls = [...lib.playlists.values()].sort((a, b) => a.name.localeCompare(b.name));
-    body = `<div class="actions"><button class="btn" data-act="new-playlist">${icon('plus')}New playlist</button>${pls.length ? `<button class="btn yt-save" data-act="yt-backup">${icon('upload')}Save playlists to YouTube</button>` : ''}</div>
+    body = `<div class="actions lib-actions"><button class="btn" data-act="new-playlist">${icon('plus')}New playlist</button><button class="btn" data-act="add-link">${icon('qr')}Add from link</button>${pls.length ? `<button class="btn yt-save" data-act="yt-backup">${icon('upload')}Save playlists to YouTube</button>` : ''}</div>
       <div class="cards"><a class="card" href="#/library/liked"><div class="card-art">${likedCover()}<button class="fab-play" data-act="play-list" data-id="liked-all" aria-label="Play">${icon('play')}</button></div><div class="card-t">Liked Songs</div><div class="card-s">${all.filter(t => t.liked).length} songs</div></a>
       ${pls.map(p => card({ href: `#/playlist/${p.id}`, img: plCover(p), title: p.name, sub: `${p.trackIds.length} songs${p.source ? ' · ' + p.source : ''}`, act: 'play-playlist', id: p.id })).join('')}</div>`;
   } else if (tab === 'albums') {
@@ -4359,12 +7318,12 @@ async function vLibrary([tab = 'songs']) {
     const imp = store.implicitAlbums().sort((a, b) => b.trackIds.length - a.trackIds.length || a.title.localeCompare(b.title));
     body = `<div class="actions"><a class="btn" href="#/search/albums">${icon('search')}Find albums</a></div>
       ${saved.length ? `<h2>Saved albums</h2>${pagedGrid('alb-saved', saved.map(albumCard))}` : empty('No saved albums yet', 'Search any album, or open one from a song (⋯ → Go to album) and tap "Save album".')}
-      ${imp.length ? `<h2>From your songs</h2><p class="muted tiny">Albums you have songs from. Open one to see and save the full album.</p>${pagedGrid('alb-imp', imp.map(a => card({ href: albumHref(a), img: a.artwork, title: a.title, sub: `${a.artist} · ${a.trackIds.length} in library`, act: 'play-album', id: a.id })))}` : ''}`;
+      ${imp.length ? `<h2>From your songs</h2><p class="muted tiny">Albums you have songs from. Open one to see and save the full album.</p>${pagedGrid('alb-imp', imp.map(a => card({ href: albumHref(a), img: a.artwork, title: a.title, sub: `${a.artist} · ${a.trackIds.length} in library`, act: 'play-album', id: a.id, extra: albumSaveBtn(a) })))}` : ''}`;
   } else if (tab === 'artists') {
     const arts = store.artists();
     artistUI.limit = PAGE_N;
     body = arts.length ? `<div class="art-tools">
-        <label class="searchbox sm art-search">${icon('search')}<input id="art-q" placeholder="Search your artists" value="${esc(artistUI.q)}" autocomplete="off" enterkeyhint="search"></label>
+        <label class="searchbox sm art-search">${icon('search')}<input id="art-q" placeholder="Search your artists" value="${esc(artistUI.q)}" autocomplete="off" enterkeyhint="search"><button type="button" class="sb-x" data-act="sb-x" aria-label="Clear" title="Clear" tabindex="-1">${icon('close')}</button></label>
         <div class="seg art-sort" role="group" aria-label="Sort artists"><button data-act="art-sort" data-v="count" class="${artistUI.sort === 'count' ? 'on' : ''}">Most songs</button><button data-act="art-sort" data-v="az" class="${artistUI.sort === 'az' ? 'on' : ''}">A–Z</button></div>
       </div>
       <div class="az">${[...new Set(arts.map(a => letterOf(a.name)))].sort((a, b) => a === '#' ? 1 : b === '#' ? -1 : a.localeCompare(b)).map(l => `<a href="#" data-act="az" data-l="${l}">${l}</a>`).join('')}</div>
@@ -4380,7 +7339,7 @@ async function vLibrary([tab = 'songs']) {
   if (aq) aq.addEventListener('input', debounce(() => { artistUI.q = aq.value; artistUI.limit = PAGE_N; redrawArtists(); }, 120));
 }
 // ---------- Long lists load 100 at a time, with a quiet "Show more" at the bottom ----------
-const PAGE_N = 100;
+const PAGE_N = 48; // cards drawn at first in album / artist grids ("Show more" for the rest)
 const pagers = new Map();
 function pagedGrid(key, items, cls = 'cards') {
   pagers.set(key, { items, at: PAGE_N });
@@ -4408,7 +7367,7 @@ function artistRows(arts) {
   return list.slice(0, artistUI.limit).map(a => {
     const L = letterOf(a.name), first = artistUI.sort === 'az' && !seen.has(L); seen.add(L);
     return `<a class="artist-row" href="#/artist/${encodeURIComponent(a.name)}" ${first || artistUI.sort !== 'az' ? `data-letter="${L}"` : ''}>
-      <div data-apic="${esc(a.name)}" data-cls="round sm">${cover(a.artwork, a.name, 'round sm')}</div><div><b>${esc(a.name)}</b><small>${a.count} song${a.count > 1 ? 's' : ''}${a.genres.size ? ' · ' + esc([...a.genres].slice(0, 2).join(', ')) : ''}</small></div>
+      ${apic(a.name, a.artwork, 'round sm')}<div><b>${esc(a.name)}</b><small>${a.count} song${a.count > 1 ? 's' : ''}${a.genres.size ? ' · ' + esc([...a.genres].slice(0, 2).join(', ')) : ''}</small></div>
       <button class="ib art-play" data-act="play-artist" data-name="${esc(a.name)}" aria-label="Play ${esc(a.name)}">${icon('play')}</button></a>`;
   }).join('') + (left > 0 ? `<div class="more-wrap span-all"><button class="more-btn" data-act="art-more">Show more <small>${left} more</small></button></div>` : '');
 }
@@ -4419,9 +7378,9 @@ function redrawArtists() {
   fillArtistPics(el);
 }
 // On phones these two fold into a ⋯ menu so the action row stays on one line
-const matchBtn = (key, name = 'My BAZINGA! playlist', job = key) => `<span class="yt-acts"><button class="btn ghost" data-act="match-list" data-list="${key}" title="Find YouTube versions for every song">${icon('yt')}Find YouTube matches</button>
+const matchBtn = (key, name = 'My BAZINGA! playlist', job = key, offline = '', noMore = false) => `<span class="yt-acts"><button class="btn ghost" data-act="match-list" data-list="${key}" title="Find YouTube versions for every song">${icon('yt')}Find YouTube matches</button>
   <button class="btn yt-save" data-act="yt-export" data-list="${key}" data-name="${esc(name)}" data-job="${esc(job)}">${icon('upload')}Save to YouTube</button></span>
-  <button class="ib lg yt-more" data-act="yt-more" data-list="${key}" data-name="${esc(name)}" data-job="${esc(job)}" aria-label="More options" title="More">${icon('more')}</button>`;
+  ${noMore ? '' : `<button class="ib lg yt-more ${offline ? 'always' : ''}" data-act="yt-more" data-list="${key}" data-name="${esc(name)}" data-job="${esc(job)}" ${offline ? `data-offline="${esc(offline)}"` : ''} aria-label="More options" title="More">${icon('more')}</button>`}`;
 
 // ---------- PLAYLIST ----------
 async function vPlaylist([id]) {
@@ -4430,14 +7389,14 @@ async function vPlaylist([id]) {
   const tracks = p.trackIds.map(i => lib.tracks.get(i)).filter(Boolean);
   setTitle(p.name);
   const dur = tracks.reduce((s, t) => s + (t.durationMs || 0), 0);
-  fstate['pl'] = fstate['pl'] && fstate['pl']._id === id ? fstate['pl'] : { sort: '', open: false, _id: id };
+  fstate['pl'] = fstate['pl'] && fstate['pl']._id === id ? fstate['pl'] : { sort: '', open: false, ...(savedFilters('pl:' + id) || {}), _id: id };
   view().innerHTML = `<div class="page">
     ${header(esc(p.name), `${esc(profile.username)} · ${tracks.length} songs${dur ? ' · ' + fmtTime(dur / 1000) : ''}${p.source ? ' · from ' + esc(p.source) : ''}`, cover(plCover(p), p.name), '', 'Playlist')}
     <div class="actions">${playBtns('play-list', 'pl')}
       <button class="ib lg" data-act="share-playlist" data-id="${p.id}" title="Share">${icon('share')}</button>
-      <button class="ib lg" data-act="playlist-menu" data-id="${p.id}" title="More">${icon('more')}</button>
-      ${matchBtn('pl', p.name, p.id)}</div>
-    ${tracks.length ? tracksSection('pl', tracks, { playlistId: p.id, keepOrder: true, defaultSort: '' }) : empty('This playlist is empty', 'Use ⋯ → "Add to playlist" on any song.')}
+      <button class="ib lg" data-act="playlist-menu" data-id="${p.id}" aria-label="More options" title="More">${icon('more')}</button>
+      ${matchBtn('pl', p.name, p.id, '', true)}</div>
+    ${tracks.length ? tracksSection('pl', tracks, { playlistId: p.id, keepOrder: true, reorder: true, defaultSort: '' }) : empty('This playlist is empty', 'Use ⋯ → "Add to playlist" on any song.')}
   </div>`;
   observeMore();
 }
@@ -4475,10 +7434,9 @@ async function vAlbum(arg, my) {
   view().innerHTML = `<div class="page">
     ${header(esc(album.title), `${artistLink} · ${album.year || ''} · ${tracks.length} songs${dur ? ' · ' + fmtTime(dur / 1000) : ''}${album.genre ? ' · ' + esc(album.genre) : ''}`, cover(album.artwork, album.title), '', 'Album')}
     <div class="actions">${playBtns('play-list', 'album')}
-      ${savedA ? `<button class="btn" data-act="unsave-album" data-id="${esc(album.id)}">${icon('check')}Saved</button>` : `<button class="btn primary-o" data-act="save-album">${icon('plus')}Save album</button>`}
+      ${savedA ? `<button class="btn save-alb" data-act="unsave-album" data-id="${esc(album.id)}">${icon('check')}<span>Saved</span></button>` : `<button class="btn primary-o save-alb" data-act="save-album">${icon('plus')}<span>Save<span class="hide-sm"> album</span></span></button>`}
       <button class="ib lg" data-act="share-album" title="Share">${icon('share')}</button>
-      <button class="btn ghost" data-act="album-offline">${icon('offline')}Offline files${offlineN ? ` (${offlineN}/${tracks.length})` : ''}</button>
-      ${matchBtn('album', `${album.title} — ${album.artist}`, 'album:' + album.id)}</div>
+      ${matchBtn('album', `${album.title} — ${album.artist}`, 'album:' + album.id, `Offline files${offlineN ? ` (${offlineN}/${tracks.length})` : ''}`)}</div>
     ${tracksSection('album', tracks, { noFilter: true, numbered: true })}
     ${album.releaseDate ? `<p class="muted tiny pad">Released ${new Date(album.releaseDate).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' })}</p>` : ''}
   </div>`;
@@ -4490,12 +7448,16 @@ async function vArtist([name], my) {
   const n = norm(name);
   const mine = store.saved().filter(t => (t.artists?.length ? t.artists : [mainArtist(t.artist)]).some(a => norm(a) === n) || norm(mainArtist(t.artist)) === n);
   const a = store.artists().find(x => x.key === n);
-  view().innerHTML = `<div class="page">${header(esc(name), mine.length ? `${mine.length} song${mine.length === 1 ? '' : 's'} in your library` : 'Not in your library yet', `<div data-apic="${esc(name)}" data-cls="hero round">${cover(a?.artwork || mine[0]?.artwork, name, 'hero round')}</div>`, '', 'artist')}
+  view().innerHTML = `<div class="page">${header(esc(name), mine.length ? `${mine.length} song${mine.length === 1 ? '' : 's'} in your library` : 'Not in your library yet', apic(name, a?.artwork || mine[0]?.artwork, 'hero round'), '', 'artist')}
     <div class="actions">${mine.length ? playBtns('play-list', 'artist-mine') : ''}</div>
     ${mine.length ? `<h2>In your library</h2>${tracksSection('artist-mine', mine, { defaultSort: 'newest' })}`
       : `<div class="panel artist-empty">${icon('heart')}<div><b>No songs by ${esc(name)} in your library yet</b><p class="muted tiny">Tap the ♡ on any song below to add it, or <a class="lnk" href="#/search" data-artist-search="${esc(name)}">search for more</a>.</p></div></div>`}
     <div id="artist-top">${loader(mine.length ? 'Loading popular songs…' : `Finding the top songs by ${name}…`, 'sm')}</div>
+    <div id="artist-topalb"></div>
     <div id="artist-albums"></div></div>`;
+  // The big photo is fetched right now (ahead of anything else), not when it scrolls into view
+  const heroPic = view().querySelector('.page [data-apic][data-cls="hero round"]');
+  if (heroPic) meta.artistPicture(name, true).then(pic => swapPic(heroPic, pic));
   observeMore(); fillArtistPics();
   const $top = () => $('#artist-top'), $alb = () => $('#artist-albums');
   let id = a?.itunesArtistId || mine.find(t => t.itunesArtistId && norm(mainArtist(t.artist)) === n)?.itunesArtistId;
@@ -4518,7 +7480,18 @@ async function vArtist([name], my) {
     if (!i) return;
     const albums = await meta.withTimeout(meta.artistAlbums(i).catch(() => []), 12000, []);
     if (stale(my) || !$alb() || !albums.length) return;
-    $alb().innerHTML = `<h2>Discography</h2>${pagedGrid('artist-alb', albums.map(al => card({ href: `#/album/it/${al.itunesAlbumId}`, img: al.artwork, title: al.title, sub: `${al.year || ''} · ${al.trackCount} songs` })))}`;
+    // Top 10 albums (card grid under the top songs): albums holding the artist's most popular songs
+    // come first, then full albums in Apple's popularity order. Singles are left to the discography.
+    const top = await Promise.race([topP, sleep(6000).then(() => [])]);
+    if (stale(my) || !$('#artist-topalb')) return;
+    const base = x => norm(String(x || '').replace(/\s*[\(\[].*?[\)\]]/g, '').replace(/\s*-\s*(single|ep)$/i, ''));
+    const hit = new Map();
+    top.slice(0, 10).forEach((t, r) => { for (const k of [t.itunesAlbumId && 'id:' + t.itunesAlbumId, t.album && 't:' + base(t.album)]) if (k && !hit.has(k)) hit.set(k, r); });
+    const songRank = a => Math.min(hit.get('id:' + a.itunesAlbumId) ?? 99, hit.get('t:' + base(a.title)) ?? 99);
+    const full = albums.filter(a => (a.trackCount || 0) >= 5 || songRank(a) < 99);
+    const topAlb = [...full].sort((a, b) => (songRank(a) - songRank(b)) || ((a.rank ?? 0) - (b.rank ?? 0))).slice(0, 10);
+    if (topAlb.length >= 2) $('#artist-topalb').innerHTML = `<div class="sec-h"><h2>Top 10 albums</h2></div><div class="cards top-albums">${topAlb.map(al => card({ href: `#/album/it/${al.itunesAlbumId}`, img: al.artwork, title: al.title, sub: [al.year, `${al.trackCount} songs`].filter(Boolean).join(' · '), act: 'play-it-album', id: al.itunesAlbumId, extra: albumSaveBtn(al) })).join('')}</div>`;
+    $alb().innerHTML = `<h2>Discography</h2>${pagedGrid('artist-alb', albums.map(al => card({ href: `#/album/it/${al.itunesAlbumId}`, img: al.artwork, title: al.title, sub: `${al.year || ''} · ${al.trackCount} songs`, act: 'play-it-album', id: al.itunesAlbumId, extra: albumSaveBtn(al) })))}`;
   });
   await Promise.race([topP, sleep(50)]);
 }
@@ -4563,6 +7536,48 @@ async function ytResultsToTracks(results) {
   }
   return out;
 }
+// ---------- Search relevance ----------
+// Only keep results that actually match what was typed: every word must appear (as the start of a
+// word in the title / artist / album), with one typo allowed in longer words. Best matches first.
+const STOP = new Set(['the', 'a', 'an', 'by', 'and', 'of', 'feat', 'ft', 'with', 'x']);
+function near(a, b) { // edit distance <= 1
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0, j = 0, d = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { i++; j++; continue; }
+    if (++d > 1) return false;
+    if (a.length > b.length) i++; else if (b.length > a.length) j++; else { i++; j++; }
+  }
+  return d + (a.length - i) + (b.length - j) <= 1;
+}
+function relevance(q) {
+  const nq = norm(q);
+  const toks = nq.split(' ').filter(t => t && !STOP.has(t));
+  const words = toks.length ? toks : nq.split(' ').filter(Boolean);
+  return (...fields) => {
+    const text = norm(fields.filter(Boolean).join(' '));
+    if (!words.length) return 1;
+    const tw = text.split(' ');
+    let hits = 0, exact = 0;
+    for (const t of words) {
+      if (tw.some(w => w === t)) { hits++; exact++; }
+      else if (tw.some(w => w.startsWith(t) || (t.length >= 5 && w.length >= 4 && near(t, w.slice(0, t.length + 1)) ) || (t.length >= 5 && near(t, w)))) hits++;
+      else if (t.length >= 3 && text.replace(/ /g, '').includes(t)) hits += 0.8; // "acdc" vs "ac dc"
+    }
+    const need = words.length >= 4 ? words.length - 1 : words.length;
+    if (hits < need) return null;
+    let sc = hits + exact * 0.5;
+    if (text.includes(nq)) sc += 3;
+    if (norm(fields[0] || '').startsWith(nq)) sc += 2;
+    return sc;
+  };
+}
+function keepRelevant(list, q, fieldsOf) {
+  const rel = relevance(q);
+  return list.map((x, i) => ({ x, i, s: rel(...fieldsOf(x)) })).filter(o => o.s !== null)
+    .sort((a, b) => (b.s - a.s) || (a.i - b.i)).map(o => o.x);
+}
+
 let searchSeq = 0;
 async function doSearch(q, tab) {
   lastSearch.q = q;
@@ -4578,13 +7593,14 @@ async function doSearch(q, tab) {
   const ytPart = async (target, limit) => {
     if (q.length < 2) return;
     try {
-      const res = await yt.rawSearch(q, { preferFree: true });
+      const res = keepRelevant(await yt.rawSearch(q, { preferFree: true }), q, r => [r.title, r.author]);
       if (!alive()) return;
       const tracks = (await ytResultsToTracks(res)).slice(0, limit);
+      prefetchTop(tracks, 2);
       const el = $(target); if (!el) return;
       el.innerHTML = tracks.length ? `<div class="sec-h"><h2>${icon('yt')} From YouTube</h2>${tab === 'all' && tracks.length >= limit ? '<a class="lnk" href="#/search/youtube">See all</a>' : ''}</div>${rowsFor('s-yt-list', tracks)}` : (tab === 'youtube' ? '<p class="muted">No YouTube results.</p>' : '');
       markNow();
-    } catch (e) { const el = $(target); if (el && alive()) el.innerHTML = tab === 'youtube' ? `<p class="muted">${esc(e.message)}</p>` : ''; }
+    } catch (e) { const el = $(target); if (el && alive()) el.innerHTML = tab === 'youtube' ? `<div class="yt-err-box">${errHTML(e.message, false, 'search')}</div>` : ''; }
   };
   if (tab === 'youtube') return ytPart('#s-main', 20);
   if (tab === 'all') ytPart('#s-yt', 6);
@@ -4601,20 +7617,39 @@ async function doSearch(q, tab) {
     const parts = { artists: '', albums: '', songs: '' };
     const paint = () => {
       if (!alive() || !box()) return;
-      const html = parts.artists + parts.albums + parts.songs;
+      const html = parts.songs + parts.artists + parts.albums;
       if (html) { box().innerHTML = html + (settled < 3 ? `<div class="s-more">${loader('', 'sm inline')}</div>` : ''); fillArtistPics(box()); markNow(); }
       else if (settled === 3) box().innerHTML = `<p class="muted">No results from the music catalogue for "${esc(q)}". Check the spelling, or try the YouTube tab.</p>`;
     };
     const part = (p, fill) => meta.withTimeout(Promise.resolve(p), 9000, []).then(v => { if (alive()) { fill(v || []); settled++; shown++; paint(); } }, () => { settled++; paint(); });
     await Promise.all([
-      part(artistsP, v => { parts.artists = v.length ? `<h2>Artists</h2><div class="${tab === 'all' ? 'shelf' : 'cards'}">${v.map(a => artistCard(a.name, a.picture || '', a.genre)).join('')}</div>` : ''; }),
-      part(albumsP, v => { parts.albums = v.length ? `<h2>Albums</h2><div class="${tab === 'all' ? 'shelf' : 'cards'}">${v.map(a => card({ href: `#/album/it/${a.itunesAlbumId}`, img: a.artwork, title: a.title, sub: `${a.artist} · ${a.year || ''}`, act: 'play-it-album', id: a.itunesAlbumId })).join('')}</div>` : ''; }),
-      part(songsP, v => { const st = v.map(t => lib.tracks.get(t.id) || store.remember(t)); parts.songs = st.length ? `<h2>Songs</h2>${rowsFor('s-songs', st)}` : ''; })
+      part(artistsP.then?.(v => keepRelevant(v, q, a => [a.name])) ?? artistsP, v => { parts.artists = v.length ? `<h2>Artists</h2><div class="${tab === 'all' ? 'shelf' : 'cards'}">${v.map(a => artistCard(a.name, a.picture || '', a.genre)).join('')}</div>` : ''; }),
+      part(albumsP.then?.(v => keepRelevant(v, q, a => [a.title, a.artist])) ?? albumsP, v => { parts.albums = v.length ? `<h2>Albums</h2><div class="${tab === 'all' ? 'shelf' : 'cards'}">${v.map(a => card({ href: `#/album/it/${a.itunesAlbumId}`, img: a.artwork, title: a.title, sub: `${a.artist} · ${a.year || ''}`, act: 'play-it-album', id: a.itunesAlbumId, extra: albumSaveBtn(a) })).join('')}</div>` : ''; }),
+      part(songsP.then?.(v => keepRelevant(v, q, t => [t.title, t.artist, t.album])) ?? songsP, v => { const st = dedupeSongs(v, local).map(t => lib.tracks.get(t.id) || store.remember(t)); prefetchTop(st, 3); parts.songs = st.length ? `<h2>Songs</h2>${rowsFor('s-songs', st)}` : ''; })
     ]);
   } catch (e) {
     if (alive()) $('#s-main').innerHTML = '<p class="muted">Music search is unavailable right now. Try again in a moment.</p>';
   }
 }
+// One row per song: the catalogue often lists the same song several times (single, album, deluxe,
+// explicit/clean, "feat." spelled differently, remasters). Keep the first (best match), prefer one with
+// a cover, and skip songs already shown under "In your library". Remixes, live and acoustic versions stay.
+const songKey = t => norm(String(t.title || '')
+  .replace(/\s*[\(\[](feat|ft|with)\.?[^\)\]]*[\)\]]/gi, '')
+  .replace(/\s*[\(\[][^\)\]]*\b(explicit|clean|remaster(ed)?|album version|single version|original( mix| version)?|radio edit|bonus track|from [^\)\]]*)\b[^\)\]]*[\)\]]/gi, '')
+  .replace(/\s+-\s+(\d{4}\s+)?(remaster(ed)?|single version|album version|radio edit)(\s+\d{4})?$/i, '')) + '|' + norm(mainArtist(t.artist));
+function dedupeSongs(list, already = []) {
+  const seen = new Map(), have = new Set(already.map(songKey));
+  for (const t of list) {
+    const k = songKey(t); if (have.has(k)) continue;
+    const prev = seen.get(k);
+    if (!prev) seen.set(k, t);
+    else if (!prev.artwork && t.artwork) seen.set(k, t);
+  }
+  return [...seen.values()];
+}
+// Look up the YouTube version of the top results right away, so tapping one starts instantly
+function prefetchTop(tracks, n) { setTimeout(() => tracks.slice(0, n).forEach((t, k) => setTimeout(() => player.prefetch(t.id), k * 450)), 250); }
 function rowsFor(key, tracks) {
   lists.set(key, tracks.map(t => t.id));
   const cur = player.current()?.id;
@@ -4631,7 +7666,7 @@ async function importSection() {
     <div class="panel">
       <div class="panel-h">${icon('spotify', 'brand-sp')}<div><h2>From Spotify</h2><p class="muted tiny">Your Liked Songs and every playlist — no account setup, takes about a minute. Uses <b>Exportify</b>, a free, open-source tool that reads your Spotify library (read-only) right in your browser.</p></div></div>
       <ol class="steps">
-        <li><b>Open Exportify</b> below → tap <b>Get Started</b> → log in to Spotify and allow access.</li>
+        <li><b>Open Exportify</b> below (or go to <a class="lnk" href="https://exportify.net" target="_blank" rel="noopener">exportify.net</a>) → tap <b>Get Started</b> → log in to Spotify and allow access.</li>
         <li>Tap <b>Export All</b> to download everything (a <code>.zip</code>), or <b>Export</b> next to just the playlists you want (<code>.csv</code>).</li>
         <li>Come back here and choose the downloaded file. Liked Songs go to your Liked Songs, every playlist comes in as a playlist.</li>
       </ol>
@@ -4652,6 +7687,10 @@ async function importSection() {
           <li>Save, then copy the <b>Client ID</b> and paste it below.</li></ol>
         <form class="inline-form" id="sp-form"><input name="cid" placeholder="Spotify Client ID" value="${esc(clientId)}" required pattern="[A-Za-z0-9]{20,40}"><button class="btn">${icon('spotify')}Connect Spotify</button></form>`}
       </details>
+    </div>
+    <div class="panel">
+      <div class="panel-h">${icon('qr')}<div><h2>From a BAZINGA! link or QR code</h2><p class="muted tiny">Someone shared a song, playlist or album with you? Paste the link or scan the QR code, then tap <b>Save to my library</b>.</p></div></div>
+      <div class="row-btns"><button class="btn primary" data-act="add-link">${icon('qr')}Add from link or QR code</button></div>
     </div>
     <div class="panel">
       <div class="panel-h">${icon('yt', 'brand-yt')}<div><h2>From YouTube</h2><p class="muted tiny">Bring in your YouTube playlists and Liked videos — handy as a second backup of your music. Each song keeps the exact video from the playlist.</p></div></div>
@@ -4694,7 +7733,7 @@ function wireImport() {
     if (fd.get('name')) { const p = await store.createPlaylist(fd.get('name'), saved.map(t => t.id), { source: 'pasted' }); location.hash = '#/playlist/' + p.id; }
     else { await Promise.all(saved.map(t => store.updateTrack(t.id, { liked: true }))); toast(`${saved.length} songs added to Liked`); location.hash = '#/library/liked'; }
   });
-  $('[data-act-change="csv"]').addEventListener('change', e => importCSVFiles([...e.target.files]));
+  $('[data-act-change="csv"]').addEventListener('change', e => { importCSVFiles([...e.target.files]); e.target.value = ''; });
   $$('[data-act-change="exportify-file"]').forEach(i => i.addEventListener('change', e => { exportifyWaiting = false; importCSVFiles([...e.target.files], { source: 'Spotify' }); e.target.value = ''; }));
   $('[data-act-change="apple"]').addEventListener('change', e => importAppleFiles([...e.target.files]));
   $('#ytlink-form').addEventListener('submit', e => { e.preventDefault(); ytImportLink(e.target.u.value.trim()); });
@@ -4713,6 +7752,8 @@ async function importCSVFiles(files, { source = 'CSV' } = {}) {
   if (!csvs.length) { if (items.length) toast('No songs found in that file', 'err'); return; }
   const prog = csvs.length > 1 ? progress(`Importing ${csvs.length} playlists…`) : null;
   let likedN = 0, pls = 0, songs = 0, firstPl = null;
+  const usedNames = new Map(); // each file becomes its own playlist, even if two files share a name
+  const report = [];
   for (let i = 0; i < csvs.length; i++) {
     const f = csvs[i];
     prog?.set(i + 1, csvs.length);
@@ -4720,19 +7761,26 @@ async function importCSVFiles(files, { source = 'CSV' } = {}) {
     try {
       const tracks = imp.tracksFromCSV(f.text);
       if (!tracks.length) continue;
-      const name = f.name.replace(/\.csv$/i, '').replace(/[_]+/g, ' ').trim();
-      if (/^liked( songs)?$|liked.?songs|^liked$/i.test(name)) {
+      const base = (f.name.split('/').pop() || 'Playlist').replace(/\.csv$/i, '').replace(/[_]+/g, ' ').replace(/\s+/g, ' ').trim() || 'Imported playlist';
+      // Only a file that is clearly your Liked Songs export goes into Liked Songs; everything else is a playlist
+      if (/^(your |my )?liked( songs)?$/i.test(base)) {
         await store.upsertTracks(tracks.map(t => ({ ...t, liked: true, likedAt: t.addedAt || Date.now() })));
-        likedN += tracks.length; songs += tracks.length; continue;
+        likedN += tracks.length; songs += tracks.length; report.push(['Liked Songs', tracks.length]); continue;
       }
+      const k = base.toLowerCase(), n = (usedNames.get(k) || 0) + 1; usedNames.set(k, n);
+      const name = n > 1 ? `${base} (${n})` : base;
       const saved = await store.upsertTracks(tracks);
-      const ex = [...lib.playlists.values()].find(x => x.name === name && (x.source === source || x.source === 'CSV' || x.source === 'Spotify'));
-      if (ex) { ex.trackIds = saved.map(t => t.id); await store.savePlaylist(ex); firstPl = firstPl || ex; }
-      else firstPl = firstPl || await store.createPlaylist(name, saved.map(t => t.id), { source });
-      pls++; songs += saved.length;
+      // Re-importing the same playlist file updates it (only the first file with that name in this batch)
+      const ex = n === 1 && [...lib.playlists.values()].find(x => x.name === name && (x.source === source || x.source === 'CSV' || x.source === 'Spotify'));
+      let pl;
+      if (ex) { ex.trackIds = saved.map(t => t.id); await store.savePlaylist(ex); pl = ex; }
+      else pl = await store.createPlaylist(name, saved.map(t => t.id), { source });
+      firstPl = firstPl || pl;
+      pls++; songs += saved.length; report.push([name, saved.length]);
     } catch (e) { toast(`${f.name}: ${e.message}`, 'err'); }
   }
-  const msg = [likedN ? `${likedN} Liked Songs` : '', pls ? `${pls} playlist${pls > 1 ? 's' : ''}` : ''].filter(Boolean).join(' and ');
+  const msg = [pls ? `${pls} playlist${pls > 1 ? 's' : ''}` : '', likedN ? `${likedN} Liked Songs` : ''].filter(Boolean).join(' and ');
+  if (report.length > 1) setTimeout(() => modal(`<h3>${icon('check')} Imported ${report.length} files</h3><div class="imp-report">${report.map(([n, c]) => `<div><span>${esc(n)}</span><b>${c} song${c === 1 ? "" : "s"}</b></div>`).join('')}</div><div class="modal-actions center"><button class="btn primary" data-close>Done</button></div>`), 400);
   if (prog) prog.done(msg ? `Imported ${msg} ✓` : 'Nothing to import'); else if (msg) toast(`Imported ${msg} ✓`, 'ok'); else toast('No songs found in that file', 'err');
   renderSidebarPlaylists();
   if (pls === 1 && !likedN && firstPl) location.hash = '#/playlist/' + firstPl.id;
@@ -4907,6 +7955,42 @@ async function addLocalFiles(files, { albumHint } = {}) {
 }
 
 // ---------- SETTINGS ----------
+// Scroll so the section's title sits just under the sticky top bar + section tabs (nothing hidden)
+function jumpToSection(id, smooth) {
+  const el = document.getElementById(id), main = $('#main'); if (!el || !main) return;
+  if (el.classList.contains('set-acc')) toggleSetSection(el, true);
+  // where the tabs end once they've stuck under the top bar (they sit lower before you scroll)
+  const tb = $('.topbar'), topEdge = Math.max(tb && getComputedStyle(tb).display !== 'none' ? tb.getBoundingClientRect().bottom : 0, main.getBoundingClientRect().top);
+  const covered = topEdge + ($('.set-jump')?.offsetHeight || 0) - 6;
+  const target = main.scrollTop + el.getBoundingClientRect().top - covered - 12;
+  main.scrollTo({ top: Math.max(0, target), behavior: smooth ? 'smooth' : 'auto' });
+  markSetTab(id);
+  // while it glides there, don't let the sections it passes light up their tabs
+  setSpyHold = Date.now() + (smooth ? 900 : 150);
+}
+// Settings tabs follow you: the tab of the section you're reading is highlighted; back at the top, none is.
+let setSpyHold = 0, setSpyRaf = 0;
+function markSetTab(id) {
+  $$('.set-jump a').forEach(a => {
+    const on = !!id && a.dataset.jump === id;
+    if (a.classList.contains('on') !== on) { a.classList.toggle('on', on); if (on) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current'); }
+    if (on) { const bar = a.parentElement, l = a.offsetLeft - bar.offsetLeft, r = l + a.offsetWidth; if (l < bar.scrollLeft || r > bar.scrollLeft + bar.clientWidth) bar.scrollTo({ left: Math.max(0, l - 16), behavior: 'smooth' }); }
+  });
+}
+function settingsSpy() {
+  if (setSpyRaf) return;
+  setSpyRaf = requestAnimationFrame(() => {
+    setSpyRaf = 0;
+    const bar = $('.set-jump'), main = $('#main'); if (!bar || !main) return;
+    if (Date.now() < setSpyHold) { setSpyHold = Math.min(setSpyHold, Date.now() + 160); return; }
+    if (main.scrollTop < 40) return markSetTab(null); // back at the top: nothing selected
+    const line = bar.getBoundingClientRect().bottom + 24;
+    let cur = null;
+    for (const a of $$('.set-jump a')) { const sec = document.getElementById(a.dataset.jump); if (sec && sec.getBoundingClientRect().top <= line) cur = a.dataset.jump; }
+    if (main.scrollTop + main.clientHeight >= main.scrollHeight - 4) cur = $$('.set-jump a').map(a => a.dataset.jump).filter(id => { const e = document.getElementById(id); return e && e.getBoundingClientRect().top < innerHeight; }).pop() || cur;
+    markSetTab(cur);
+  });
+}
 async function vSettings([section] = []) {
   const lastB = await kv.get('lastBackup');
   const lastD = await kv.get('lastDownload');
@@ -4916,27 +8000,30 @@ async function vSettings([section] = []) {
   const ytPanel = await ytBackupPanel();
   view().innerHTML = `<div class="page settings-page"><h1 class="page-h">Settings</h1>
     <nav class="set-jump" aria-label="Settings sections">
-      <a href="#account" data-jump="account">${icon('user')}Account</a><a href="#import" data-jump="import">${icon('import')}Import music</a><a href="#yt-backup" data-jump="yt-backup">${icon('yt')}YouTube backup</a>
+      <a href="#account" data-jump="account">${icon('user')}You</a><a href="#sync" data-jump="sync">${icon('link')}Sync</a><a href="#import" data-jump="import">${icon('import')}Import music</a><a href="#yt-backup" data-jump="yt-backup">${icon('yt')}YouTube backup</a>
       <a href="#playback" data-jump="playback">${icon('play')}Playback</a><a href="#voice-set" data-jump="voice-set">${icon('mic')}Voice</a><a href="#backup" data-jump="backup">${icon('restore')}Backup</a></nav>
     <section class="acct-hero" id="account">
       <div class="ah-bg" ${profile.picture ? `style="background-image:url('${esc(profile.picture)}')"` : ''}></div>
       <label class="ah-pic" title="Change photo"><input type="file" accept="image/*" id="pf-file" hidden>
         <span class="avatar xl ah-av">${profile.picture ? `<img src="${esc(profile.picture)}" alt="" referrerpolicy="no-referrer">` : icon('user')}</span><span class="ah-cam">${icon('edit')}</span></label>
       <div class="ah-txt">
-        <div class="kicker">${cloud.signedIn() ? `${icon('cloud')} Synced account` : 'Your account'}</div>
+        <div class="kicker">${sync.linked() ? `${icon('cloud')} Synced across your devices` : 'On this device · no login needed'}</div>
         <h2 class="pf-name">${esc(profile.username)}</h2>
         <div class="ah-stats">${(() => { const all = store.saved(); return [[all.length, 'songs'], [all.filter(t => t.liked).length, 'liked'], [lib.playlists.size, 'playlists'], [store.artists().length, 'artists']].map(([n, l]) => `<span><b>${n}</b>${l}</span>`).join(''); })()}</div>
-        <div class="row-btns"><button class="btn" data-act="rename-user">${icon('edit')}Change username</button>${profile.picture ? `<button class="btn ghost" data-act="remove-pic">Remove photo</button>` : ''}</div>
+        <div class="row-btns"><button class="btn" data-act="rename-user">${icon('edit')}Change name</button>${profile.picture ? `<button class="btn ghost" data-act="remove-pic">Remove photo</button>` : ''}</div>
+        <div class="ah-theme"><div class="kicker">Theme color</div>${themePicker(settings.theme || currentTheme())}</div>
       </div>
     </section>
-    ${cloud.configured() ? `<div class="panel acct-panel"><h2>${icon('cloud')} Account & sync</h2>
-      ${cloud.signedIn() ? `<p class="muted">Signed in as <b>${esc(cloud.user().email || profile.username)}</b> with ${PROVIDER_NAME[providerOf(cloud.user())] || providerOf(cloud.user())}. Your library, likes, playlists and albums sync automatically across every device you sign in on.</p>
+    <div class="panel acct-panel" id="sync"><h2>${icon('link')} Sync your devices</h2>
+      ${!sync.available() ? `<p class="muted">Device sync works on the online (GitHub Pages) version of BAZINGA!. Here, use <b>Download backup now</b> below and <b>Restore from file</b> on the other device.</p>`
+      : sync.linked() ? `<p class="muted">This device is synced. Your library, likes, playlists, albums and name stay the same on every phone, computer and browser you link — no login. To add another, tap <b>Link a device</b> and scan the QR code (another browser on this phone counts as a device too).</p>
         <div id="sync-line">${syncLine()}</div>
-        <div class="row-btns"><button class="btn" data-act="sync-now">${icon('restore')}Sync now</button>${providerOf(cloud.user()) === 'email' ? `<button class="btn ghost" data-act="change-pw">${icon('shield')}Change password</button>` : ''}<button class="btn ghost" data-act="sign-out">Sign out</button></div>`
-      : `<p class="muted">Create a free account to keep your music in sync on your phone, laptop and any other device — and never lose it. Your music on this device will be added to your account.</p>
-        <div class="sso-col">${ssoButtons()}</div>`}
-    </div>` : ''}
-    <div class="panel support-panel only-m">${supportPanelInner()}</div>
+        <div class="sync-devices" id="sync-devices">${devicesHTML()}</div>
+        <div class="row-btns"><button class="btn primary" data-act="link-device">${icon('qr')}Link a device</button><button class="btn" data-act="sync-now">${icon('restore')}Sync now</button><button class="btn ghost" data-act="enter-code">I have a code</button></div>
+        <details class="howto"><summary>Stop syncing</summary><div class="row-btns"><button class="btn ghost" data-act="sync-leave">Stop syncing this device</button><button class="btn ghost danger-t" data-act="sync-forget">Turn off sync everywhere</button></div><p class="tiny muted">Synced copies pass through the free <a class="lnk" href="https://ntfy.sh" target="_blank" rel="noopener">ntfy.sh</a> relay, encrypted on your device first. Keep BAZINGA! open on a device now and then (at least every few hours when you've made changes) so your other devices can pick them up.</p><div></div></details>`
+      : `<p class="muted">Use your music on your phone, computer and every browser — no account, no password. Scan a QR code or open a link on the other device and everything stays in sync automatically. Your library is encrypted on your device before it's sent.</p>
+        <div class="row-btns"><button class="btn primary" data-act="link-device">${icon('qr')}Link a device</button><button class="btn" data-act="enter-code">${icon('link')}I have a code or link</button></div>`}
+    </div>
     ${imports}
     ${ytPanel}
     <div class="panel" id="playback"><h2>${icon('play')} Playback</h2>
@@ -4944,9 +8031,13 @@ async function vSettings([section] = []) {
         ${[['liked', 'Play Liked Songs'], ['replay', 'Replay the queue'], ['off', 'Stop']].map(([v, l]) => `<label><input type="radio" name="autoplay" value="${v}" ${(settings.autoplay || 'liked') === v ? 'checked' : ''}><span>${l}</span></label>`).join('')}
       </div></div>
       <p class="tiny muted">Autoplay keeps the music going: after the last song it starts your Liked Songs (shuffled), or plays the same queue again from the top. If the queue already was your Liked Songs, it replays them.</p>
+      <label class="toggle"><input type="checkbox" id="set-autoresume" ${settings.autoResume !== false ? 'checked' : ''}><span></span><div>Keep playing when you come back<small class="tiny muted" style="display:block">Leave BAZINGA! (or close it) while music plays, and it carries on where it was when you return.</small></div></label>
       <label class="toggle"><input type="checkbox" id="set-prefoff" ${P.preferOffline ? 'checked' : ''}><span></span>Prefer offline files when online too</label>
+      <label class="toggle"><input type="checkbox" id="set-awake" ${settings.keepAwake !== false ? 'checked' : ''}><span></span><div>Keep the screen on while BAZINGA! is open<small class="tiny muted" style="display:block">Phones stop web music when they lock — this keeps your songs playing.</small></div></label>
+      <label class="toggle"><input type="checkbox" id="set-lock" ${settings.lockFeature !== false ? 'checked' : ''}><span></span><div>Screen lock<small class="tiny muted" style="display:block">Shows a lock button (top bar on phones, sidebar on computers), and tapping an empty spot 3 times quickly locks the app so pocket touches and accidental taps do nothing. Tap 3 times again to unlock — the music keeps playing.</small></div></label>
+      <div class="fld out-row"><span>Audio output</span><button class="btn" type="button" data-act="output">${icon('speaker')}<span class="out-name">${esc(outputName())}</span></button></div>
       <button class="btn" data-act="a2hs">${icon('plus')}Add BAZINGA! to your Home Screen</button>
-      <p class="tiny muted">Lock screen & background: BAZINGA! keeps playing when you switch apps or lock your phone wherever the phone allows it, with play/pause/next on your lock screen. Songs with an offline file always keep playing. For the best results, install BAZINGA! (browser menu → Add to Home Screen).</p>
+      <p class="tiny muted">Leaving the app: phones pause YouTube songs when the screen locks or you switch apps. Press <b>▶ Play</b> on the lock screen, in Control Center (iPhone) or in the notification shade (Android) and the song carries on — when one song ends, press Play again if the next one waits. On Android, the Brave browser can also keep it going: Brave Settings → Media → <b>Background play</b>. Your own music files (Offline) keep playing by themselves.</p>
     </div>
     <div class="panel" id="voice-set"><h2>${icon('mic')} Voice assistant</h2>
       ${(() => {
@@ -4956,11 +8047,9 @@ async function vSettings([section] = []) {
           <option value="">Automatic — most natural voice (${esc(vs[0].name)})</option>
           ${vs.map(v => `<option value="${esc(v.name)}" ${settings.voiceName === v.name ? 'selected' : ''}>${esc(v.name)} · ${v.quality}</option>`).join('')}
           </select><button class="btn" id="voice-try" type="button">${icon('play')}Try it</button></div></div>
-          <p class="tiny muted">Browsers can't use Siri's voice itself, but these come close: on iPhone/iPad/Mac download a <b>Premium</b> or <b>Enhanced</b> voice (Settings → Accessibility → Spoken Content → Voices → English, e.g. "Ava (Premium)"); on Windows use Edge for the "Natural" voices; Chrome has Google voices. BAZINGA! picks the best one automatically.</p>`;
+          `;
       })()}
-      ${wakeSupported ? `<label class="toggle"><input type="checkbox" id="set-wake" ${settings.wake ? 'checked' : ''}><span></span><div>Hands-free: say <b>"Hey Bazinga"</b> to start the assistant</div></label>
-      <p class="tiny muted">While BAZINGA! is open on screen, your browser listens for "Hey Bazinga" or "Bazinga" — then just say what you want ("Hey Bazinga, play my liked songs"). Your browser's speech service does the listening; BAZINGA! doesn't record anything. Phones may play a short chime when listening restarts, and iPhones can make music sound thinner while the mic is on — turn it off any time.</p>`
-      : '<p class="tiny muted">Hands-free "Hey Bazinga" needs a browser with speech recognition (Chrome, Edge, Safari or Samsung Internet).</p>'}
+      <p class="tiny muted">Tap a mic button to talk to BAZINGA!. The microphone is only on while the assistant is open, and the music stays quiet until it closes.</p>
     </div>
     <div class="panel" id="backup"><h2>${icon('restore')} Backup & restore</h2>
       <p class="muted">BAZINGA! backs itself up automatically every time something changes. Last backup: <b>${lastB ? new Date(lastB).toLocaleString() : 'not yet'}</b>.</p>
@@ -4975,15 +8064,14 @@ async function vSettings([section] = []) {
       <p class="tiny muted">Backups contain your library, playlists, albums, YouTube matches, profile and settings. Offline music files aren't copied (they're large) — keep the originals and re-add them after a restore.</p>
     </div>
 
-    <div class="panel support-panel only-d">${supportPanelInner()}</div>
 
-    <div class="panel"><h2>${icon('mic')} Lyrics (Genius)</h2>
+    <div class="panel" id="lyrics"><h2>${icon('mic')} Lyrics (Genius)</h2>
       <p class="muted tiny">Lyrics come from Genius's official lyrics widget. If they don't load, add a free Genius access token: open <a class="lnk" href="https://genius.com/api-clients" target="_blank" rel="noopener">genius.com/api-clients</a> → New API Client (any name, any website) → Generate Access Token → paste it here. It's stored only on this device.</p>
       <form id="genius-form" class="stack"><label class="fld"><span>Genius access token (optional)</span><input name="geniusToken" value="${esc(settings.geniusToken || '')}" autocomplete="off"></label><button class="btn">Save</button></form>
     </div>
 
-    <div class="panel"><h2>${icon('yt')} YouTube matching</h2>
-      <p class="muted tiny">By default BAZINGA! finds videos through free public services — no key, no limits, but they're sometimes slow or down. For rock-solid matching add your own free YouTube Data API key (Google Cloud Console → YouTube Data API v3 → Credentials). It's stored only on this device.</p>
+    <div class="panel" id="yt-match"><h2>${icon('yt')} YouTube matching</h2>
+      <p class="muted tiny">By default BAZINGA! finds videos through free public services — no key, no limits, but they're sometimes slow or down. For rock-solid matching add your own free YouTube Data API key (<a class="lnk" href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener">Google Cloud Console</a> → YouTube Data API v3 → Credentials). It's stored only on this device.</p>
       <form id="yt-form" class="stack">
         <label class="fld"><span>Your YouTube API key (optional)</span><input name="ytKey" value="${esc(settings.ytKey)}" placeholder="AIza…" autocomplete="off"></label>
         <label class="fld"><span>Custom Invidious server (optional)</span><input name="customInstance" value="${esc(settings.customInstance)}" placeholder="https://your-invidious.example"></label>
@@ -4991,28 +8079,42 @@ async function vSettings([section] = []) {
       <button class="btn ghost" data-act="clear-ytcache">Forget all YouTube matches</button>
     </div>
 
-    <div class="panel"><h2>${icon('sparkle')} Music info</h2>
+    <div class="panel" id="music-info"><h2>${icon('sparkle')} Music info</h2>
       <label class="toggle"><input type="checkbox" id="set-enrich" ${settings.enrich !== false ? 'checked' : ''}><span></span>Automatically fill in genres, release dates & artwork</label>
       <label class="fld"><span>Music store region (for search & albums)</span><select id="set-country" class="select">${['US', 'GB', 'CA', 'AU', 'DE', 'FR', 'ES', 'IT', 'NL', 'SE', 'BR', 'MX', 'JP', 'KR', 'IN', 'NG', 'ZA', 'KE', 'ET', 'EG', 'AE', 'TR', 'PL', 'IE', 'NZ'].map(c => `<option ${settings.country === c ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
       <p class="tiny muted" id="enrich-status"></p>
     </div>
 
-    <div class="panel danger-zone"><h2>${icon('trash')} Delete account</h2>
-      ${cloud.signedIn() ? '<p class="muted"><b>You\'re signed in:</b> this also permanently deletes your BAZINGA! account and your synced music from the cloud, on every device.</p>' : ''}
-      <p class="muted">Erases your profile, library, playlists, albums, offline files and on-device backups from this device. A backup file you saved elsewhere is not touched.</p>
-      <button class="btn danger" data-act="delete-account">Delete my account</button></div>
-    <p class="tiny muted center"><a class="lnk" href="#/legal">Privacy Policy & Terms</a></p>
+    <div class="panel danger-zone" id="erase"><h2>${icon('trash')} Erase this device</h2>
+      <p class="muted">Erases your name, library, playlists, albums, offline files and on-device backups from this browser. ${sync.linked() ? 'Your other synced devices keep their music. ' : ''}A backup file you saved elsewhere is not touched.</p>
+      <button class="btn danger" data-act="delete-account">Erase everything here</button></div>
+    <p class="tiny muted center"><a class="lnk" href="#/legal">Privacy Policy & Terms</a><br><span class="app-ver">BAZINGA! ${APP_VERSION}</span></p>
   </div>`;
+  settingsAccordions(section);
   $('#pf-file').onchange = async e => { const f = e.target.files[0]; if (!f) return; profile.picture = await imageToDataURL(f, 256); await profileChanged(); rerender(); };
   $('#gcid-form')?.addEventListener('submit', async e => { e.preventDefault(); await saveSettings({ googleClientId: e.target.cid.value.trim() }); await ya.signOut(); toast('Saved — now sign in with YouTube', 'ok'); rerender(); });
   wireImport();
   $$('#set-autoplay input').forEach(i => i.onchange = () => saveSettings({ autoplay: i.value }));
+  $$('.ah-theme [data-theme]').forEach(b => b.onclick = async () => {
+    const k = b.dataset.theme; markThemePicks(k); await saveSettings({ theme: k });
+    const nm = THEMES.find(t => t[0] === k)[1];
+    // Installed app: the icon's addresses now point at this colour (see sw.js). Chrome looks again each time
+    // the app is opened and asks you to OK a new icon — "Update icon now" re-opens the app so that happens now.
+    // (iPhone/iPad never change a Home Screen icon once it's added: Apple's rule.)
+    if (isStandalone() && isIOS()) emit('toast', { msg: `${nm} it is ⚡ iPhone can't change a Home Screen icon after it's added (Apple's rule) — everything inside the app is ${nm} now.`, kind: 'ok', ms: 7000 });
+    else if (isStandalone()) emit('toast', { msg: `${nm} it is ⚡ Your Home Screen icon turns ${nm} the next time BAZINGA! opens (Chrome asks you to OK it).`, kind: 'ok', ms: 9000, action: { label: 'Update icon now', fn: () => setTimeout(() => location.reload(), 150) } });
+    else toast(`${nm} it is ⚡`, 'ok');
+  });
   $('#set-prefoff').onchange = e => player.setPreferOffline(e.target.checked);
+  $('#set-autoresume').onchange = e => { saveSettings({ autoResume: e.target.checked }); player.setAutoResume(e.target.checked); };
+  $('#set-lock').onchange = e => { saveSettings({ lockFeature: e.target.checked }); applyLockSetting(); toast(e.target.checked ? 'Screen lock is on — tap 3 times or use the lock button' : 'Screen lock is off', e.target.checked ? 'ok' : 'info'); };
+  $('#set-awake').onchange = e => { saveSettings({ keepAwake: e.target.checked }); toast(e.target.checked ? 'Your screen stays on while BAZINGA! is open ⚡' : 'Screen can lock again — music may stop when it does', e.target.checked ? 'ok' : 'info'); };
   $('#set-voice')?.addEventListener('change', e => { saveSettings({ voiceName: e.target.value }); setVoicePrefs({ name: e.target.value }); previewVoice(e.target.value); });
   $('#voice-try')?.addEventListener('click', () => previewVoice($('#set-voice').value));
-  $('#set-wake')?.addEventListener('change', e => { saveSettings({ wake: e.target.checked }); setWake(e.target.checked); toast(e.target.checked ? 'Say "Hey Bazinga" any time ⚡' : 'Hands-free listening is off', e.target.checked ? 'ok' : 'info'); });
-  $$('.set-jump a').forEach(a => a.onclick = e => { e.preventDefault(); document.getElementById(a.dataset.jump)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
-  if (section) requestAnimationFrame(() => document.getElementById(section)?.scrollIntoView({ block: 'start' }));
+  // (the tab lets go of focus right away, so it can't keep looking selected after you scroll on)
+  $$('.set-jump a').forEach(a => a.onclick = e => { e.preventDefault(); a.blur(); jumpToSection(a.dataset.jump, true); });
+  const main = $('#main'); main.removeEventListener('scroll', settingsSpy); main.addEventListener('scroll', settingsSpy, { passive: true });
+  if (section) requestAnimationFrame(() => jumpToSection(section, false));
   $('#genius-form').onsubmit = async e => { e.preventDefault(); await saveSettings({ geniusToken: e.target.geniusToken.value.trim() }); lyricsCache.clear(); toast('Saved', 'ok'); };
   $('#yt-form').onsubmit = async e => { e.preventDefault(); await saveSettings(Object.fromEntries(new FormData(e.target))); toast('Saved'); };
   $('#set-enrich').onchange = e => saveSettings({ enrich: e.target.checked });
@@ -5024,17 +8126,45 @@ async function vSettings([section] = []) {
 // ---------- SHARED LINK ----------
 async function vShared([data]) {
   let d;
-  try { d = await unpackString(data); } catch { view().innerHTML = empty('This share link is broken', 'Ask your friend to share it again.'); return; }
+  try { d = await unpackShare(data); } catch (e) { view().innerHTML = empty('This share link is broken', esc(/too old/.test(e?.message || '') ? e.message : 'Ask your friend to share it again — copy the whole link.')); return; }
   const tracks = (d.t || []).map(x => ({
-    id: trackKey(x[1], x[0]), title: x[0], artist: x[1], artists: x[1].split(/\s*,\s*/), album: x[2] || '', year: x[3] || null, genre: x[4] || '', durationMs: x[5] || 0, artwork: x[6] || '', _yt: [x[7], x[8]]
+    id: trackKey(x[1], x[0]), title: x[0], artist: x[1], artists: x[1].split(/\s*,\s*/), album: x[2] || '', year: x[3] || null, genre: x[4] || '', durationMs: x[5] || 0,
+    // (songs whose cover isn't in the link show their video's picture; the proper cover is found once saved)
+    artwork: x[6] || (x[7] || x[8] ? `https://i.ytimg.com/vi/${x[7] || x[8]}/hqdefault.jpg` : ''), shareThumb: !x[6] && !!(x[7] || x[8]), _yt: [x[7], x[8]]
   }));
   for (const t of tracks) { if (t._yt[0] || t._yt[1]) { const c = (await db.get('ytcache', t.id)) || {}; if (!c.video && t._yt[0]) c.video = t._yt[0]; if (!c.audio && t._yt[1]) c.audio = t._yt[1]; await db.put('ytcache', c, t.id); } delete t._yt; }
   const ts = tracks.map(t => lib.tracks.get(t.id) || store.remember(t));
   window.__shared = { d, tracks: ts };
   setTitle(d.n || 'Shared music');
   view().innerHTML = `<div class="page">${header(esc(d.n || 'Shared music'), `Shared by ${esc(d.by || 'a friend')} · ${ts.length} songs`, cover(d.a || ts[0]?.artwork, d.n), '', d.k === 'album' ? 'Album' : d.k === 'song' ? 'Song' : 'Playlist')}
-    <div class="actions">${playBtns('play-list', 'shared')}<button class="btn primary-o" data-act="save-shared">${icon('plus')}Save to my library</button></div>
+    ${appHint()}
+    <div class="actions">${playBtns('play-list', 'shared')}<button class="btn primary-o" data-act="save-shared">${icon('plus')}${d.k === 'song' ? 'Add to Liked Songs' : 'Save to my library'}</button></div>
     ${tracksSection('shared', ts, { noFilter: true })}</div>`;
+}
+
+// A short link / QR code (…#/r/<id>.<key>): fetched from the relay, then shown like any share link.
+// (The address bar switches to the full link, so the page still opens after the short link expires.)
+async function vRelayShare([ref], my) {
+  view().innerHTML = `<div class="page">${loader('Opening the shared music…')}</div>`;
+  try {
+    const packed = await sync.fetchShare(ref);
+    if (stale(my)) return;
+    location.replace('#/s/' + packed);
+  } catch (e) {
+    if (stale(my)) return;
+    view().innerHTML = `<div class="page">${empty(e.expired ? 'This link has expired' : 'Couldn\'t open this link', esc(e.message || 'Check your connection and try again.'), `<div class="row-btns center"><button class="btn" data-act="retry-route">Try again</button><button class="btn primary" data-act="add-link">Add from a link</button></div>`)}</div>`;
+  }
+}
+// On a shared page opened in the browser: how to get it into the BAZINGA! app on the Home Screen
+function appHint() {
+  if (isStandalone()) return '';
+  try { if (localStorage.getItem('bz_apphint_x')) return ''; } catch { }
+  const ua = navigator.userAgent, android = /android/i.test(ua);
+  const how = isIOS() ? 'iPhone and iPad open links in Safari. Tap <b>Copy link</b>, open BAZINGA! from your Home Screen, then <b>Library → Playlists → Add from link</b> (it pastes it in for you).'
+    : android ? 'Links you tap in other apps open in the BAZINGA! app by themselves. From here: <b>⋮ → Open in BAZINGA!</b>, or copy the link and use <b>Add from link</b> in the app.'
+    : 'In Chrome or Edge, click <b>Open in app</b> in the address bar — or copy the link and use <b>Add from link</b> in the app.';
+  return `<div class="app-hint"><span class="ah-ic">${icon('sparkle')}</span><div class="ah-txt"><b>Have the BAZINGA! app on your Home Screen?</b><small>${how}</small></div>
+    <div class="ah-btns"><button class="btn sm" data-act="copy" data-v="${esc(location.href)}">${icon('link')}Copy link</button><button class="ib sm" data-act="apphint-x" aria-label="Hide this tip">${icon('close')}</button></div></div>`;
 }
 
 // ---------- LEGAL ----------
@@ -5336,106 +8466,304 @@ async function ytImportLink(link) {
   } catch (e) { pr.fail(e.message); }
 }
 
-// ---------- Support (Buy Me a Coffee) ----------
-const supportPanelInner = () => `<h2>${icon('coffee')} Support BAZINGA!</h2><p class="muted tiny">Free, no ads, made by one person. Tips keep it going — and land you on the <a class="lnk" href="#/support">Top tippers board</a>.</p>${coffeeButton()}`;
-const coffeeButton = (label = 'Buy me a coffee', cls = '') => `<a class="coffee-btn ${cls}" href="${BMC_URL}" target="_blank" rel="noopener">
-  <span class="cb-cup"><i></i><i></i><i></i>${icon('coffee')}</span><span class="cb-txt"><b>${label}</b><small>buymeacoffee.com/bazinga.app</small></span><span class="cb-shine"></span></a>`;
-async function vSupport() {
-  if (!lbCache) lbCache = await kv.get('lbCache');
-  clearInterval(lbTimer);
-  lbTimer = setInterval(() => { if (location.hash.startsWith('#/support') && !document.hidden) loadLeaderboard(); else clearInterval(lbTimer); }, 60000);
-  setTimeout(loadLeaderboard, 50);
-  view().innerHTML = `<div class="page support">
-    <section class="sup-hero">
-      <div class="sup-bg"></div>
-      <div class="sup-txt">
-        <div class="kicker">Support BAZINGA!</div>
-        <h1>Keep the music free ⚡</h1>
-        <p>BAZINGA! has no ads, no subscriptions and no tracking — it's built and kept alive by one person. If it makes your day a little louder, a coffee goes a long way.</p>
-        ${coffeeButton('Buy me a coffee', 'big')}
-        <p class="tiny muted">Payments are handled securely by Buy Me a Coffee. BAZINGA! never sees your card details.</p>
-      </div>
-      <div class="sup-qr"><div class="qr-card"><img src="icons/bmc-qr.png" alt="QR code for buymeacoffee.com/bazinga.app" width="240" height="240"><span>Scan to tip from your phone</span></div></div>
-    </section>
-    <section class="lb" id="leaderboard" aria-label="Top tippers">
-      <div class="lb-head"><div><div class="kicker">Hall of fame</div><h2>Top 5 tippers</h2></div>${cloud.configured() ? '<span class="lb-live"><i></i>Live</span>' : ''}</div>
-      <div class="lb-body">${leaderboardHTML(lbCache)}</div>
-      <p class="tiny muted lb-note">Ranked by total tips. Names appear as entered on Buy Me a Coffee — choose to stay anonymous there and you'll show as "Anonymous".</p>
-    </section>
-    <div class="sup-grid">
-      <div class="panel"><h2>${icon('heart')} What your tip does</h2><p class="muted">Keeps the app free for everyone, pays for testing devices and time spent on new features like the voice assistant and YouTube sync.</p></div>
-      <div class="panel"><h2>${icon('share')} Free ways to help</h2><p class="muted">Share a playlist with a friend, follow along, and tell people about BAZINGA!</p>
-        <div class="row-btns"><a class="btn" href="https://www.instagram.com/bazinga.app" target="_blank" rel="noopener">${icon('instagram')}@bazinga.app</a><a class="btn" href="https://x.com/bazinga_app" target="_blank" rel="noopener">${icon('xsocial')}@bazinga_app</a></div></div>
-    </div>
-  </div>`;
-}
-// ---------- Live top-5 tippers leaderboard (Supabase, fed by the Buy Me a Coffee webhook) ----------
-let lbCache = null, lbTimer = null;
-const money = (n, cur = 'USD') => { try { return new Intl.NumberFormat(undefined, { style: 'currency', currency: cur, maximumFractionDigits: n % 1 ? 2 : 0 }).format(n); } catch { return '$' + n; } };
-function leaderboardHTML(list) {
-  const rows = (list || []).slice(0, 5);
-  const medal = ['gold', 'silver', 'bronze'];
-  const slot = (t, i) => t ? `<li class="lb-row r${i + 1} ${medal[i] || ''}" style="--d:${i * 70}ms">
-      <span class="lb-rank">${i === 0 ? '<span class="lb-crown">👑</span>' : ''}${i + 1}</span>
-      <span class="lb-av" style="--c:${genreColorSafe(t.name)}">${esc((t.name || 'A')[0].toUpperCase())}</span>
-      <span class="lb-name"><b>${esc(t.name || 'Anonymous')}</b><small>${t.coffees ? `${t.coffees} coffee${t.coffees > 1 ? 's' : ''} ☕` : 'Supporter ⚡'}</small></span>
-      <span class="lb-amt">${money(+t.total, t.currency || 'USD')}</span></li>`
-    : `<li class="lb-row open" style="--d:${i * 70}ms"><span class="lb-rank">${i + 1}</span><span class="lb-av">?</span><span class="lb-name"><b>Your name here</b><small>${i === 0 ? 'Claim the crown 👑' : 'Open spot'}</small></span><a class="lb-claim" href="${BMC_URL}" target="_blank" rel="noopener">Tip</a></li>`;
-  return `<ol class="lb-list">${Array.from({ length: 5 }, (_, i) => slot(rows[i], i)).join('')}</ol>
-    ${!rows.length ? `<p class="lb-empty">The board is wide open — be the first legend on it. ⚡</p>` : ''}`;
-}
-const genreColorSafe = n => { let h = 7; for (const c of String(n)) h = (h * 33 + c.charCodeAt(0)) % 360; return `hsl(${h} 70% 45%)`; };
-async function loadLeaderboard() {
-  if (!cloud.configured()) return;
-  try {
-    const list = await cloud.publicRpc('top_tippers');
-    if (!Array.isArray(list)) return;
-    const changed = JSON.stringify(list) !== JSON.stringify(lbCache);
-    lbCache = list; kv.set('lbCache', list);
-    const el = $('#leaderboard .lb-body'); if (el && changed) el.innerHTML = leaderboardHTML(list);
-  } catch (e) { console.warn('leaderboard', e.message); }
+// Coming back to BAZINGA!: the browser wants a tap before the music can carry on
+on('resume-blocked', () => { if (!$('#toasts .resume-t')) { toastUndo('Tap anywhere to keep listening', () => player.play(), '▶ Play'); setTimeout(() => $('#toasts .toast:last-child')?.classList.add('resume-t'), 0); } });
+
+// ================= SHORT ERRORS WITH A FIX =================
+// Player/search errors stay one short line, with a button that fixes them right there.
+function errHTML(msg, compact = false, where = 'player') {
+  const retry = where === 'search' ? `<button type="button" class="err-btn" data-act="search-retry">Try Again!</button>` : `<button type="button" class="err-btn" data-p="retry">Try Again!</button>`;
+  const fix = `<a class="err-fix" href="#/settings/yt-match" ${where === 'search' ? '' : 'data-p="fix"'} title="Settings → YouTube matching">${icon('settings')}Fix issue</a>`;
+  if (msg === yt.YT_UNREACHABLE) return `<span class="err-line${compact ? ' compact' : ''}"><span class="err-text"><span class="e-long">${esc(msg)}</span><span class="e-short">Couldn't reach YouTube.</span></span>${retry}${fix}</span>`;
+  if (where === 'player' && (msg === player.NO_MATCH || /^YouTube won/.test(msg))) return `<span class="err-line${compact ? ' compact' : ''}"><span class="err-text">${esc(msg)}</span><button type="button" class="err-btn" data-p="setlink">Set link</button></span>`;
+  return `<span class="err-text">${esc(msg)}</span>`;
 }
 
-// Gentle, occasional thank-you popup (never on the first days, never more than once every 3 weeks)
-async function supportPopup(force = false) {
-  const st = (await kv.get('supportPrompt')) || {};
-  st.lastShown = Date.now(); await kv.set('supportPrompt', st); // record first, so it never shows twice
-  const r = await modal(`<div class="sup-pop">
-      <div class="sp-cup">${icon('coffee')}<i></i><i></i><i></i></div>
-      <h3>Enjoying BAZINGA!?</h3>
-      <p class="muted">It's free, ad-free and made by one person. If you'd like to say thanks, you can buy me a coffee — even a small tip helps keep it going.</p>
-      <img class="sp-qr" src="icons/bmc-qr.png" alt="QR code for buymeacoffee.com/bazinga.app" width="168" height="168">
-      ${coffeeButton()}
-      <div class="modal-actions center"><button class="btn ghost" data-resolve="later">Maybe later</button><button class="btn ghost" data-resolve="done">I already did ❤️</button></div>
-    </div>`, { onMount: m => m.querySelector('.coffee-btn').addEventListener('click', () => { m.dataset.tipped = 1; }) });
-  st.lastShown = Date.now();
-  if (r === 'done') st.snoozeUntil = Date.now() + 120 * 864e5;
-  await kv.set('supportPrompt', st);
+// ================= AUDIO OUTPUT (speakers, Bluetooth, AirPlay) =================
+let outLabels = new Map();
+const outputName = () => { const id = player.outputId(); return id ? (outLabels.get(id) || 'Chosen device') : 'This device (system sound)'; };
+const isBT = l => /airpods|beats|buds|bluetooth|headphone|headset|bose|sony|jbl|wh-|wf-|jabra|sennheiser|soundcore|marshall|powerbeats|earbuds|pixel buds|galaxy buds/i.test(l || '');
+function osTip(canAP) {
+  const ua = navigator.userAgent;
+  if (isIOS()) return (canAP ? 'Tap <b>AirPlay &amp; Bluetooth</b> above, or open' : 'Open') + ' Control Center and tap the AirPlay icon on the music card, then pick your headphones.';
+  if (/android/i.test(ua)) return 'Swipe down from the top, tap the <b>output button</b> on the music card (or Quick Settings → Media output), then pick your headphones.';
+  if (/Mac/.test(navigator.platform || ua)) return 'Click <b>Control Center</b> in the menu bar → <b>Sound</b>, then pick your headphones or speaker. It switches instantly, no need to open System Settings.';
+  if (/Win/.test(navigator.platform || ua)) return 'Press <b>Windows + Ctrl + V</b> (Windows 11) or click the speaker icon in the taskbar, then pick your headphones or speaker.';
+  return 'Pick your headphones or speaker in your system\'s sound menu.';
 }
-async function maybeSupportPopup() {
-  const st = (await kv.get('supportPrompt')) || {};
-  const today = new Date().toISOString().slice(0, 10);
-  st.days = st.days || [];
-  if (!st.days.includes(today)) { st.days.push(today); st.days = st.days.slice(-30); }
-  await kv.set('supportPrompt', st);
-  const plays = (await kv.get('plays')) || 0;
-  if (st.days.length >= 3 && plays >= 15 && Date.now() - (st.lastShown || 0) > 21 * 864e5 && Date.now() > (st.snoozeUntil || 0)) {
-    setTimeout(() => { if (!document.querySelector('.modal-wrap') && !document.body.classList.contains('np-open')) supportPopup(); }, 20000);
+async function outputSheet() {
+  // Phones and tablets switch every app's sound in one place (the system picker), so they get that instead of a list
+  const mobileOS = isIOS() || /android/i.test(navigator.userAgent);
+  const canPick = player.canPickOutput() && !mobileOS, canSel = player.canSelectOutput() && !mobileOS, canAP = player.canAirPlay();
+  const devs = canPick ? await player.listOutputs() : [];
+  const named = devs.some(d => d.label);
+  outLabels = new Map(devs.filter(d => d.label).map(d => [d.deviceId, d.label.replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i, '')]));
+  const cur = player.outputId();
+  const list = devs.filter(d => d.label && d.deviceId !== 'default').map(d => {
+    const name = outLabels.get(d.deviceId);
+    return `<button type="button" class="out-dev ${cur === d.deviceId ? 'on' : ''}" data-resolve="dev:${esc(d.deviceId)}">${icon(isBT(name) ? 'bluetooth' : 'speaker')}<span><b>${esc(name)}</b><small>${isBT(name) ? 'Bluetooth' : 'Speaker'}</small></span>${cur === d.deviceId ? icon('check') : ''}</button>`;
+  }).join('');
+  const ytNow = P.source !== 'local';
+  const r = await modal(`<div class="out-sheet"><h3>${icon('speaker')} Play on…</h3>
+    ${canAP ? `<button type="button" class="btn primary block" data-resolve="airplay">${icon('bluetooth')}AirPlay &amp; Bluetooth</button>` : ''}
+    ${canPick ? `<div class="out-list">
+      <button type="button" class="out-dev ${!cur ? 'on' : ''}" data-resolve="dev:default">${icon('volume')}<span><b>This device</b><small>Follows your system sound output</small></span>${!cur ? icon('check') : ''}</button>
+      ${list}</div>
+      ${!named ? `<button type="button" class="btn block" data-resolve="names">${icon('bluetooth')}Show my headphones &amp; speakers</button><p class="tiny muted">Your browser only shares device names after you allow the microphone once. BAZINGA! closes it straight away and never records.</p>` : ''}
+      ${canSel ? `<button type="button" class="btn block" data-resolve="select">${icon('plus')}Find another device…</button>` : ''}` : ''}
+    <div class="sub-panel out-tip"><b>${icon('yt')} ${ytNow ? 'Playing from YouTube' : 'YouTube songs'}</b><p class="tiny muted">${mobileOS ? 'Your phone sends all of BAZINGA!\'s sound (YouTube and offline songs) to the output you pick in its system menu.' : `YouTube always plays through your system's sound output${canPick ? ' (the list above moves offline songs)' : ''}.`} Quickest way to switch it: ${osTip(canAP)}</p></div>
+  </div>`);
+  if (!r) return;
+  try {
+    if (r === 'airplay') { if (!player.airplay()) toast('AirPlay isn\'t available here', 'err'); return; }
+    if (r === 'names') { await player.unlockOutputNames(); return outputSheet(); }
+    if (r === 'select') { const d = await player.chooseOutput(); toast(`Playing on ${d.label || 'your device'} ⚡`, 'ok'); return; }
+    if (r.startsWith('dev:')) {
+      const id = r.slice(4); await player.setOutput(id);
+      const nm = id === 'default' ? 'this device' : outLabels.get(id) || 'your device';
+      toast(P.source === 'local' || id === 'default' ? `Playing on ${nm} ⚡` : `Offline songs play on ${nm}. YouTube follows your system sound.`, 'ok');
+    }
+  } catch (e) { if (e?.name !== 'AbortError' && e?.name !== 'NotAllowedError') toast(e.message || 'Couldn\'t switch the output', 'err'); else if (e?.name === 'NotAllowedError') toast('Allow the microphone once so the browser can show device names', 'err'); }
+}
+on('output-added', d => { if (!profile) return; toastUndo(`🎧 ${d.label.replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i, '')} connected`, () => outputSheet(), 'Play on…'); });
+on('output', () => { const el = $('.out-row .out-name'); if (el) el.textContent = outputName(); $$('[data-p="output"]').forEach(b => b.classList.toggle('on', !!player.outputId())); });
+
+// ================= SETTINGS SECTIONS (open / close) =================
+// Each section is one tidy button (icon, title, one-line description). Tap it and the whole section drops
+// open underneath; tap again and it folds back up, so Settings stays short and easy to scroll.
+const SET_DESC = {
+  sync: 'Same music on every phone, computer and browser. No account needed.',
+  import: 'Spotify, YouTube, Apple Music, CSV files, a pasted list or your own files.',
+  'yt-backup': 'Save your playlists to YouTube and bring them back in.',
+  playback: 'Autoplay, audio output, offline files, screen on and screen lock.',
+  'voice-set': 'Choose the voice BAZINGA! talks with.',
+  backup: 'Automatic backups, backup files and restoring.',
+  lyrics: 'Add a free Genius token if lyrics don\'t load.',
+  'yt-match': 'How BAZINGA! finds videos. Add your own key for rock-solid matching.',
+  'music-info': 'Genres, release dates, artwork and your music store region.',
+  erase: 'Remove your name, music and backups from this browser.'
+};
+const setOpen = new Set(); // which sections are open (kept while you move around the app)
+function settingsAccordions(openId) {
+  const page = $('.settings-page'); if (!page) return;
+  if (openId) setOpen.add(openId);
+  for (const sec of page.querySelectorAll(':scope > .panel, :scope > .set-group')) {
+    const h = sec.querySelector(':scope > h2, :scope > .group-h'); if (!h || !sec.id) continue;
+    const ic = h.querySelector('svg.ic')?.outerHTML || icon('settings');
+    const title = h.textContent.trim();
+    h.remove(); sec.querySelector(':scope > .group-sub')?.remove();
+    const body = document.createElement('div'); body.className = 'sa-body'; body.id = sec.id + '-body'; body.setAttribute('role', 'region');
+    const inner = document.createElement('div'); inner.className = 'sa-inner';
+    inner.append(...sec.childNodes); body.append(inner);
+    const head = document.createElement('button'); head.type = 'button'; head.className = 'sa-head';
+    head.setAttribute('aria-controls', body.id);
+    head.innerHTML = `<span class="sa-ic">${ic}</span><span class="sa-txt"><b>${esc(title)}</b><small>${esc(SET_DESC[sec.id] || '')}</small></span><span class="sa-chev" aria-hidden="true">${icon('down')}</span>`;
+    sec.append(head, body); sec.classList.add('set-acc');
+    const open = setOpen.has(sec.id);
+    sec.classList.toggle('open', open); sec.classList.toggle('settled', open); head.setAttribute('aria-expanded', String(open));
+    head.onclick = () => toggleSetSection(sec);
   }
+}
+function toggleSetSection(sec, force) {
+  const open = force ?? !sec.classList.contains('open');
+  if (open === sec.classList.contains('open')) return;
+  clearTimeout(sec._settle);
+  sec.classList.remove('settled'); // (contents are clipped while it moves)
+  sec.classList.toggle('open', open);
+  sec.querySelector(':scope > .sa-head')?.setAttribute('aria-expanded', String(open));
+  if (open) { setOpen.add(sec.id); sec._settle = setTimeout(() => sec.classList.add('settled'), 480); }
+  else setOpen.delete(sec.id);
+}
+
+// ================= HELP (Home) =================
+const helpBtn = () => `<button type="button" class="hh-help" data-act="help" aria-label="Help: getting started and questions" title="Help">${icon('help')}</button>`;
+const FAQ = [
+  ['Where does the music come from?', 'BAZINGA! plays each song from YouTube, as the official music video or an audio version. Your library itself is a list of songs saved on your device. Music files you own can play straight from your device, even offline.'],
+  ['How do I bring in my Spotify or Apple Music songs?', 'Go to Settings → Import music. For Spotify, tap <b>Open Exportify</b> (<a class="lnk" href="https://exportify.net" target="_blank" rel="noopener">exportify.net</a>), export everything and choose the downloaded file. For Apple Music, export your library from the Music app on a Mac or PC and drop the file in.'],
+  ['Do I need an account?', 'No. There\'s no login, email or password. Your name, music and settings live on this device. Use <b>Sync your devices</b> in Settings to have them on your phone and computer too.'],
+  ['Why does the music stop when I lock my phone?', 'Phones pause web video players when the screen locks or you switch apps. Press ▶ Play on the lock screen, in Control Center (iPhone) or in the notification shade (Android) and the song carries on (press Play again if the next song waits). On Android, Brave browser’s Settings → Media → Background play also keeps it going. Your own music files (Offline) keep playing by themselves.'],
+  ['How do I switch between video and audio?', 'In the player, tap <b>Video</b> or <b>Audio</b>. BAZINGA! remembers your choice.'],
+  ['A song plays the wrong video. How do I fix it?', 'Tap ⋯ on the song → <b>Set music video link</b> or <b>Set audio link</b>, then paste a YouTube link or tap <b>Search again automatically</b>.'],
+  ['It says it couldn\'t reach YouTube. What now?', 'Tap <b>Try Again!</b>. The free search services are sometimes busy. For rock-solid matching add your own free YouTube key in Settings → YouTube matching.'],
+  ['How do I play on my Bluetooth headphones?', 'Tap the speaker icon in the player (<b>Play on…</b>). It shows your devices and the quickest way to switch your system sound to them.'],
+  ['How do I install BAZINGA! like an app?', 'Settings → Playback → <b>Add BAZINGA! to your Home Screen</b>. On iPhone: Share → Add to Home Screen.'],
+  ['Is my music backed up?', 'Yes. BAZINGA! saves a backup on this device after every change. In Settings → Backup you can also keep a backup file or download one any time.'],
+  ['Is BAZINGA! free?', 'Yes — completely free, with no ads, no tracking and nothing to buy.']
+];
+async function helpSheet() {
+  const steps = [
+    ['import', 'Bring in your music', 'Import from Spotify, Apple Music, YouTube, a CSV file, a pasted list or your own music files.', '#/import', 'Import music'],
+    ['play', 'Press play', 'Tap any song, or the BAZINGA! button for a fresh mix of new songs from your favorite artists.', '', ''],
+    ['video', 'Video or audio', 'Watch the music video or switch to Audio in the player. Like songs with ♡ to build your Liked Songs.', '', ''],
+    ['link', 'Take it everywhere', 'Sync your devices with a QR code. No account needed.', '#/settings/sync', 'Sync devices']
+  ];
+  await modal(`<div class="help-sheet">
+    <div class="help-top"><span class="help-ic">${icon('help')}</span><div><h3>Getting started</h3><p class="muted tiny">Four steps and you're listening.</p></div></div>
+    <ol class="help-steps">${steps.map(([ic, h, d, href, lbl], i) => `<li style="--i:${i}"><span class="hs-n">${icon(ic)}</span><div><b>${h}</b><p>${d}</p>${href ? `<a class="btn sm" href="${href}" data-close>${lbl}</a>` : ''}</div></li>`).join('')}</ol>
+    <h4 class="help-faq-h">Frequently asked questions</h4>
+    <div class="faq">${FAQ.map(([q, a], i) => `<div class="faq-i" data-i="${i}"><button type="button" class="faq-q" aria-expanded="false"><span>${q}</span>${icon('down')}</button><div class="faq-a"><div><p>${a}</p></div></div></div>`).join('')}</div>
+    <p class="tiny muted center help-more">Still stuck? Message <a class="lnk" href="https://www.instagram.com/bazinga.app" target="_blank" rel="noopener">@bazinga.app</a> on Instagram.</p>
+  </div>`, {
+    wide: true,
+    onMount: m => {
+      m.classList.add('help-modal');
+      m.addEventListener('click', e => {
+        const q = e.target.closest('.faq-q'); if (!q) return;
+        const it = q.parentElement, open = !it.classList.contains('open');
+        it.classList.toggle('open', open); q.setAttribute('aria-expanded', String(open));
+      });
+    }
+  });
 }
 
 // ================= SHARING =================
+// Sharing gives one short link (+ its QR code): the song / playlist / album is put on the relay ENCRYPTED
+// with a key that's only in the link, and kept there for 12 hours. (Only if the relay can't be reached is
+// the longer link — the whole list packed inside it, no expiry — given instead, so sharing still works.)
+const appBase = () => location.origin + location.pathname;
 async function shareTracks(kind, name, tracks, artwork) {
   const t = [];
   for (const x of tracks.slice(0, 400)) {
     const c = await db.get('ytcache', x.id) || {};
-    t.push([x.title, x.artist, x.album || '', x.year || yearOf(x.releaseDate) || 0, x.genre || '', x.durationMs || 0, (x.artwork || '').startsWith('data:') ? '' : x.artwork || '', c.video || '', c.audio || '']);
+    t.push({ title: x.title, artist: x.artist, album: x.album, year: x.year || yearOf(x.releaseDate), genre: x.genre, durationMs: x.durationMs, artwork: (x.artwork || '').startsWith('data:') ? '' : x.artwork, video: c.video, audio: c.audio });
   }
-  const packed = await packToString({ k: kind, n: name, by: profile.username, a: (artwork || '').startsWith('data:') ? '' : artwork, t });
-  const url = location.href.split('#')[0] + '#/s/' + packed;
-  modal(`<h3>Share "${esc(name)}"</h3><p class="muted tiny">Anyone with this link can open, play and save it in their own BAZINGA! app. The whole ${kind} is packed inside the link — nothing is uploaded anywhere.</p>
-    <div class="copy-box"><input readonly value="${esc(url)}" aria-label="Share link"></div>
-    <button class="btn primary big" data-act="copy" data-v="${esc(url)}">${icon('link')}Copy link</button>`);
+  const packed = await packShare({ kind, name, by: profile.username, artwork: (artwork || '').startsWith('data:') ? '' : artwork, tracks: t });
+  const full = appBase() + '#/s/' + packed;
+  const noun = kind === 'song' ? 'song' : kind;
+  let cur = '';
+  await modal(`<div class="share-dlg">
+    <h3>${icon('share')} Share "${esc(name)}"</h3>
+    <p class="muted tiny">Anyone with the link can open, play and save this ${noun} in their own BAZINGA!.</p>
+    <div class="copy-box"><input readonly value="Making your link…" aria-label="Share link"></div>
+    <p class="tiny muted share-note"></p>
+    <div class="row-btns center share-btns"><button type="button" class="btn primary big" data-copy disabled>${icon('link')}Copy link</button>${navigator.share ? `<button type="button" class="btn big" data-native disabled>${icon('share')}Share…</button>` : ''}</div>
+    <div class="share-qr"><div class="qr-box"><div class="qr-wait">${loader('', 'sm')}</div></div><p class="tiny muted qr-note"></p></div>
+  </div>`, {
+    focus: false,
+    onMount: async m => {
+      m.classList.add('share-modal');
+      const inp = m.querySelector('.copy-box input'), note = m.querySelector('.share-note'), qrBox = m.querySelector('.qr-box'), qrNote = m.querySelector('.qr-note');
+      inp.addEventListener('focus', () => inp.select());
+      m.querySelector('[data-copy]').onclick = async e => {
+        const b = e.currentTarget; if (!cur) return;
+        const ok = await copyText(cur);
+        toast(ok ? 'Link copied ✓' : 'Couldn\'t copy — select the link and copy it', ok ? 'ok' : 'err');
+        if (ok) { b.innerHTML = `${icon('check')}Copied!`; setTimeout(() => { if (b.isConnected) b.innerHTML = `${icon('link')}Copy link`; }, 2000); }
+      };
+      m.querySelector('[data-native]')?.addEventListener('click', () => { if (cur) navigator.share({ title: name, text: `${name} — on BAZINGA!`, url: cur }).catch(() => { }); });
+      const ready = (url, msg, qrMsg) => {
+        if (!m.isConnected) return;
+        cur = url; inp.value = url; note.textContent = msg;
+        m.querySelectorAll('[data-copy], [data-native]').forEach(b => { b.disabled = false; });
+        try { if (url.length > 2300) throw 0; qrBox.innerHTML = qrSVG(url); qrNote.innerHTML = qrMsg; }
+        catch { qrBox.remove(); qrNote.textContent = 'Too long for a QR code — send the link instead.'; }
+      };
+      const tip = 'Scan it with the phone camera, or in BAZINGA!: <b>Library → Playlists → Add from link</b>.';
+      try {
+        const r = await sync.postShare(packed);
+        ready(appBase() + '#/r/' + r.ref, `Works for ${r.hours} hours. Opened in time, it can be saved for good.`, tip);
+      } catch (err) {
+        ready(full, `Couldn't make a short link right now (${err?.message || 'no connection'}), so here's the longer link instead — it works forever.`, tip);
+      }
+    }
+  });
+}
+
+// ---------- Add from a link or QR code ----------
+// Paste a share link (any copy of BAZINGA!), or scan its QR code with the camera / from a photo.
+// Browsers with a built-in QR reader use it; iPhone/iPad Safari and Firefox use BAZINGA!'s own (qr.js).
+let qrDetector;
+async function detectorFor() {
+  if (qrDetector !== undefined) return qrDetector;
+  qrDetector = null;
+  try { if ('BarcodeDetector' in window && (await BarcodeDetector.getSupportedFormats()).includes('qr_code')) qrDetector = new BarcodeDetector({ formats: ['qr_code'] }); } catch { }
+  return qrDetector;
+}
+// Read a QR code from a video frame / picture (drawn into a canvas, middle part, at most `max` px)
+async function scanSource(src, sw, sh, max = 900, cropFrac = 1) {
+  const det = await detectorFor();
+  if (det) { try { const r = await det.detect(src); if (r?.[0]?.rawValue) return r[0].rawValue; } catch { } if (cropFrac === 1) return null; }
+  const side = Math.min(sw, sh) * cropFrac, sx = (sw - side) / 2, sy = (sh - side) / 2;
+  const k = Math.min(1, max / side), cw = Math.round(side * k);
+  const c = scanSource.c || (scanSource.c = document.createElement('canvas'));
+  c.width = c.height = cw;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(src, sx, sy, side, side, 0, 0, cw, cw);
+  return readQR(ctx.getImageData(0, 0, cw, cw));
+}
+async function openShareRef(ref) {
+  if (!ref) return false;
+  if (ref.kind === 'link' || ref.kind === 'c') { joinFlow(ref.kind === 'link' ? { secret: ref.data } : { code: ref.data }); return true; }
+  location.hash = `#/${ref.kind}/${ref.data}`;
+  return true;
+}
+async function addFromLinkDialog(prefill = '') {
+  let stream = null, timer = 0, done = false;
+  const canCam = !!navigator.mediaDevices?.getUserMedia && (location.protocol === 'https:' || location.hostname === 'localhost');
+  const stop = () => { done = true; clearTimeout(timer); try { stream?.getTracks().forEach(t => t.stop()); } catch { } stream = null; };
+  const res = await modal(`<div class="addlink-dlg">
+    <h3>${icon('qr')} Add from a link or QR code</h3>
+    <p class="muted">Paste a BAZINGA! share link — a song, playlist or album — or scan its QR code. YouTube playlist links work too.</p>
+    <form class="addlink-form" novalidate><label class="searchbox big-in">${icon('link')}<input name="v" value="${esc(prefill)}" placeholder="Paste a link here" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go" aria-label="Share link"><button type="button" class="sb-x" data-act="sb-x" aria-label="Clear" title="Clear" tabindex="-1">${icon('close')}</button></label>
+      <div class="addlink-btns">${navigator.clipboard?.readText ? `<button type="button" class="btn big" data-paste>${icon('file')}Paste</button>` : ''}<button class="btn primary big">Open</button></div>
+      <p class="addlink-err tiny" role="alert" hidden></p></form>
+    <div class="scan-area" hidden><video playsinline muted autoplay></video><div class="scan-frame" aria-hidden="true"><i></i><i></i><i></i><i></i></div><p class="scan-msg">Point the camera at the QR code</p></div>
+    <div class="scan-btns">${canCam ? `<button type="button" class="btn primary-o big" data-scan>${icon('qr')}Scan with the camera</button>` : ''}<button type="button" class="btn ghost" data-photo>${icon('upload')}Scan a photo or screenshot</button></div>
+  </div>`, {
+    ownForms: true, cls: 'addlink-modal', focus: !matchMedia('(pointer: coarse)').matches,
+    onMount: (m, close) => {
+      const inp = m.querySelector('input'), err = m.querySelector('.addlink-err');
+      const fail = msg => { err.textContent = msg; err.hidden = false; };
+      const take = text => {
+        const ref = findShareRef(text);
+        if (ref) { stop(); close({ ref }); return true; }
+        if (yt.parsePlaylistId(text)) { stop(); close({ yt: text.trim() }); return true; }
+        return false;
+      };
+      m.querySelector('form').addEventListener('submit', e => { e.preventDefault(); const v = inp.value.trim(); if (!v) return inp.focus(); if (!take(v)) fail('That isn\'t a BAZINGA! share link. Ask for the link again (it has "#/s/" or "#/r/" in it).'); });
+      inp.addEventListener('input', () => { err.hidden = true; if (findShareRef(inp.value)) take(inp.value); });
+      m.querySelector('[data-paste]')?.addEventListener('click', async () => {
+        try { const v = await navigator.clipboard.readText(); inp.value = v.trim(); if (!take(v)) fail(v.trim() ? 'What you copied isn\'t a BAZINGA! share link.' : 'Nothing copied yet — copy the link first.'); }
+        catch { inp.focus(); fail('Long-press the box and choose Paste.'); }
+      });
+      // photo / screenshot
+      m.querySelector('[data-photo]').addEventListener('click', () => pickFile('image/*', async f => {
+        err.hidden = true;
+        try {
+          const bmp = await (window.createImageBitmap ? createImageBitmap(f) : new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = URL.createObjectURL(f); }));
+          const w = bmp.width, h = bmp.height;
+          let txt = await scanSource(bmp, w, h, 1400, 1);
+          if (!txt) txt = await scanSource(bmp, w, h, 1100, 0.75);
+          if (!txt) return fail('No QR code found in that picture. Try one where the code is bigger and sharp.');
+          if (!take(txt)) fail('That QR code isn\'t a BAZINGA! link.');
+        } catch { fail('Couldn\'t open that picture.'); }
+      }));
+      // live camera
+      m.querySelector('[data-scan]')?.addEventListener('click', async e => {
+        const btn = e.currentTarget, area = m.querySelector('.scan-area'), video = area.querySelector('video'), msg = area.querySelector('.scan-msg');
+        err.hidden = true;
+        try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false }); }
+        catch (x) { return fail(x?.name === 'NotAllowedError' ? 'BAZINGA! isn\'t allowed to use the camera. Allow it in your browser settings, or scan a photo instead.' : 'Couldn\'t start the camera — scan a photo instead.'); }
+        if (done) return stop();
+        btn.hidden = true; area.hidden = false;
+        video.srcObject = stream; try { await video.play(); } catch { }
+        let wrong = 0;
+        const tick = async () => {
+          if (done || !m.isConnected) return stop();
+          if (video.readyState >= 2 && video.videoWidth) {
+            let txt = null;
+            try { txt = await scanSource(video, video.videoWidth, video.videoHeight, 720, 0.8); } catch { }
+            if (txt && !take(txt) && ++wrong < 40) msg.textContent = 'That QR code isn\'t a BAZINGA! link';
+          }
+          timer = setTimeout(tick, 160);
+        };
+        tick();
+      });
+      if (prefill && findShareRef(prefill)) setTimeout(() => take(prefill), 0);
+    }
+  }).finally(stop);
+  if (res?.ref) openShareRef(res.ref);
+  else if (res?.yt) ytImportLink(res.yt);
 }
 
 // Copy that also works where the Clipboard API isn't available (e.g. opened from a file)
@@ -5453,11 +8781,11 @@ async function trackMenu(btn, id, plId) {
   const c = await db.get('ytcache', id) || {};
   const pls = [...lib.playlists.values()];
   const k = await menu(btn, [
-    { header: `<b>${esc(displayTitle(t))}</b><small>${esc(t.artist)}</small>` },
+    { header: `<b class="tclamp">${esc(displayTitle(t))}</b><small>${esc(t.artist)}</small>` },
     { k: 'next', label: 'Play next', icon: 'play' },
-    { k: 'queue', label: 'Add to queue', icon: 'queue' },
+    { k: 'like', label: t.liked ? 'Remove from Liked' : 'Add to Liked Songs', icon: t.liked ? 'heartFill' : 'heart' },
     { k: 'addpl', label: 'Add to playlist…', icon: 'plus' },
-    { k: 'like', label: t.liked ? 'Remove from Liked' : 'Add to Liked Songs', icon: 'heart' },
+    { k: 'queue', label: 'Add to queue', icon: 'queue' },
     '-',
     t.album || t.itunesAlbumId ? { k: 'album', label: 'Go to album', icon: 'disc' } : null,
     t.album || t.itunesAlbumId ? { k: 'savealbum', label: 'Save full album', icon: 'plus' } : null,
@@ -5465,11 +8793,13 @@ async function trackMenu(btn, id, plId) {
     { k: 'share', label: 'Share song', icon: 'share' },
     '-',
     { k: 'ytv', label: c.video ? 'Change music video link' : 'Set music video link', icon: 'video' },
-    { k: 'yta', label: c.audio ? 'Change audio link' : 'Set audio link', icon: 'audio' },
+    { k: 'yta', label: c.audio ? 'Change audio link' : 'Set audio link', icon: 'wave' },
     c.video || c.audio ? { k: 'ytopen', label: 'Open on YouTube', icon: 'yt' } : null,
     { k: 'file', label: t.localFileId ? 'Replace offline file' : 'Attach offline file', icon: 'offline' },
     t.localFileId ? { k: 'unfile', label: 'Remove offline file', icon: 'cloudOff' } : null,
     '-',
+    plId ? { k: 'pltop', label: 'Move to top of playlist', icon: 'up' } : null,
+    plId ? { k: 'plbottom', label: 'Move to bottom of playlist', icon: 'down' } : null,
     plId ? { k: 'unpl', label: 'Remove from this playlist', icon: 'trash', danger: true } : null,
     !t.transient ? { k: 'del', label: 'Remove from library', icon: 'trash', danger: true } : null
   ]);
@@ -5485,7 +8815,15 @@ async function trackMenu(btn, id, plId) {
   if (k === 'ytopen') window.open('https://www.youtube.com/watch?v=' + (c[P.mode] || c.video || c.audio), '_blank', 'noopener');
   if (k === 'file') pickFile('audio/*,.mp3,.m4a,.flac,.ogg,.opus,.wav', f => attachFile(t, f));
   if (k === 'unfile') { await db.del('files', t.localFileId); await store.updateTrack(id, { localFileId: null }); toast('Offline file removed'); }
-  if (k === 'unpl') { const r = await store.removeFromPlaylist(plId, id); toastUndo('Removed from playlist', async () => { await store.undoRemoveFromPlaylist(r); toast('Put back ✓'); }); }
+  if (k === 'pltop' || k === 'plbottom') {
+    const p = lib.playlists.get(plId); if (!p) return;
+    const before = p.trackIds.slice();
+    await store.moveInPlaylist(plId, id, k === 'pltop' ? 0 : p.trackIds.length);
+    if (fstate.pl?._id === plId) fstate.pl.sort = ''; // show the playlist in its own order so the move is visible
+    plOrderChanged(p, true);
+    toastUndo(k === 'pltop' ? 'Moved to the top' : 'Moved to the bottom', async () => { p.trackIds = before; await store.savePlaylist(p, { quiet: true }); plOrderChanged(p, true); });
+  }
+  if (k === 'unpl') { dropRow('pl', id); const r = await store.removeFromPlaylist(plId, id); toastUndo('Removed from playlist', async () => { await store.undoRemoveFromPlaylist(r); toast('Put back ✓'); }); }
   if (k === 'del' && await confirmBox('Remove from library?', `"${esc(t.title)}" will be removed from your library and all playlists.`, 'Remove', true)) { await store.deleteTrack(id); toast('Removed'); }
 }
 
@@ -5516,18 +8854,71 @@ async function setYTLink(t, mode, c) {
   if (player.current()?.id === t.id && P.mode === mode) player.reloadCurrent();
 }
 
+// Add to playlist: a big list of your playlists. Ones that already have the song show a ✓ —
+// tap again to take it out, or tap others to add it there too. Every change can be undone from its toast.
 async function addToPlaylistDialog(ids) {
-  const pls = [...lib.playlists.values()].sort((a, b) => a.name.localeCompare(b.name));
-  const r = await modal(`<h3>Add to playlist</h3><div class="pick-list">
-    <button class="pick" data-resolve="__new">${'<div class="cover sm noimg"><span>+</span></div>'}<span><b>New playlist</b></span></button>
-    ${pls.map(p => `<button class="pick" data-resolve="${p.id}">${cover(plCover(p), p.name, 'sm')}<span><b>${esc(p.name)}</b><small>${p.trackIds.length} songs</small></span></button>`).join('')}</div>`);
-  if (!r) return;
-  for (const id of ids) { const t = lib.tracks.get(id); if (t?.transient) await store.upsertTracks([t]); }
-  if (r === '__new') {
-    const name = await promptText('New playlist', '', 'Name', 'Create'); if (!name) return;
-    await store.createPlaylist(name, ids); toast(`Added to "${name}"`);
-  } else { const n = await store.addToPlaylist(r, ids); toast(n ? `Added to "${lib.playlists.get(r).name}"` : 'Already in that playlist'); }
-  renderSidebarPlaylists();
+  ids = [...new Set(ids)].filter(id => lib.tracks.has(id));
+  if (!ids.length) return;
+  // a copy of each song, so a song taken out (and cleaned up) can still be added somewhere else
+  const snaps = new Map(ids.map(id => [id, stripTransient(lib.tracks.get(id))]));
+  const ensure = async () => { const need = ids.filter(id => !lib.tracks.has(id) || lib.tracks.get(id).transient).map(id => snaps.get(id)); if (need.length) await store.upsertTracks(need); };
+  const one = ids.length === 1 ? lib.tracks.get(ids[0]) : null;
+  let changed = false, q = '';
+  const stateOf = p => { let n = 0; const has = new Set(p.trackIds); for (const id of ids) if (has.has(id)) n++; return n === 0 ? 'off' : n === ids.length ? 'on' : 'some'; };
+  const rowHTML = p => { const st = stateOf(p); return `<button type="button" class="pick pl-pick ${st}" data-pk="${esc(p.id)}" aria-pressed="${st === 'on' ? 'true' : st === 'some' ? 'mixed' : 'false'}">
+      ${cover(plCover(p), p.name, 'sm')}<span><b>${esc(p.name)}</b><small>${p.trackIds.length} song${p.trackIds.length === 1 ? '' : 's'}${st === 'on' ? ' · added' : ''}</small></span>
+      <i class="pl-check" aria-hidden="true">${icon(st === 'some' ? 'minus' : 'check')}</i></button>`; };
+  const listHTML = () => {
+    const nq = norm(q);
+    const pls = [...lib.playlists.values()].filter(p => !nq || norm(p.name).includes(nq)).sort((a, b) => a.name.localeCompare(b.name));
+    return `<button type="button" class="pick pl-pick pl-new" data-pk="__new"><div class="cover sm noimg"><span>${icon('plus')}</span></div><span><b>New playlist</b><small>${q ? `Name it "${esc(q)}"` : 'Start a new one with this song'}</small></span></button>`
+      + (pls.length ? pls.map(rowHTML).join('') : `<p class="muted tiny pad">No playlists match "${esc(q)}".</p>`);
+  };
+  const many = lib.playlists.size > 6;
+  await modal(`<div class="pl-dlg"><h3>Add to playlist</h3>
+    <p class="muted tiny pl-dlg-sub">${one ? `<b>${esc(displayTitle(one))}</b> · ${esc(one.artist)}` : `${ids.length} songs`}</p>
+    ${many ? `<label class="searchbox sm pl-q">${icon('search')}<input type="search" placeholder="Find a playlist" autocomplete="off" enterkeyhint="search" aria-label="Find a playlist"><button type="button" class="sb-x" data-act="sb-x" aria-label="Clear" title="Clear" tabindex="-1">${icon('close')}</button></label>` : ''}
+    <div class="pick-list pl-list">${listHTML()}</div>
+    <div class="modal-actions"><button type="button" class="btn primary" data-close>Done</button></div></div>`, {
+    focus: !matchMedia('(pointer: coarse)').matches,
+    onMount: (m) => {
+      m.classList.add('pl-modal');
+      const list = m.querySelector('.pl-list');
+      const redraw = () => { const sc = list.scrollTop; list.innerHTML = listHTML(); list.scrollTop = sc; };
+      const redrawOne = pid => { const b = list.querySelector(`[data-pk="${CSS.escape(pid)}"]`), p = lib.playlists.get(pid); if (b && p) b.outerHTML = rowHTML(p); else redraw(); };
+      m.querySelector('.pl-q input')?.addEventListener('input', e => { q = e.target.value; redraw(); });
+      list.addEventListener('click', async e => {
+        const b = e.target.closest('[data-pk]'); if (!b || b.dataset.busy) return;
+        const pid = b.dataset.pk;
+        b.dataset.busy = '1';
+        try {
+          if (pid === '__new') {
+            const name = await promptText('New playlist', q, 'Name', 'Create'); if (!name) return;
+            await ensure();
+            const np = await store.createPlaylist(name, ids); changed = true;
+            renderSidebarPlaylists(); redraw();
+            toastUndo(`Added to "${name}"`, async () => { await store.deletePlaylist(np.id); renderSidebarPlaylists(); if (list.isConnected) redraw(); toast('Undone'); });
+            return;
+          }
+          const p = lib.playlists.get(pid); if (!p) return;
+          if (stateOf(p) === 'on') {
+            const r = await store.removeManyFromPlaylist(pid, ids, { quiet: true }); changed = true;
+            redrawOne(pid);
+            toastUndo(`Removed from "${p.name}"`, async () => { await store.undoRemoveMany(r); if (list.isConnected) redrawOne(pid); toast('Put back ✓'); });
+          } else {
+            await ensure();
+            const has = new Set(p.trackIds), added = ids.filter(id => !has.has(id));
+            p.trackIds = [...p.trackIds, ...added];
+            await store.savePlaylist(p, { quiet: true }); changed = true;
+            redrawOne(pid);
+            const b2 = list.querySelector(`[data-pk="${CSS.escape(pid)}"]`); b2?.classList.add('pop');
+            toastUndo(`Added to "${p.name}"`, async () => { await store.removeManyFromPlaylist(pid, added); if (list.isConnected) redrawOne(pid); toast('Undone'); });
+          }
+        } finally { if (b.isConnected) delete b.dataset.busy; }
+      });
+    }
+  });
+  if (changed) { renderSidebarPlaylists(); store.bump(); softRefresh(); }
 }
 
 async function resolveAlbum(t) {
@@ -5554,7 +8945,12 @@ const stripTransient = t => { const x = { ...t }; delete x.transient; return x; 
 
 async function playlistMenu(btn, id) {
   const p = lib.playlists.get(id); if (!p) return;
+  // One ⋯ for everything: on phones the YouTube buttons live in here too (on computers they're on the page)
+  const narrow = innerWidth <= 700;
   const k = await menu(btn, [
+    narrow ? { k: 'yt-match', label: 'Find YouTube matches', icon: 'yt' } : null,
+    narrow ? { k: 'yt-save', label: 'Save to YouTube', icon: 'upload' } : null,
+    narrow ? '-' : null,
     { k: 'rename', label: 'Rename', icon: 'edit' },
     { k: 'cover', label: 'Change cover', icon: 'file' },
     { k: 'dup', label: 'Duplicate', icon: 'plus' },
@@ -5562,8 +8958,10 @@ async function playlistMenu(btn, id) {
     p.spotifyId ? { k: 'resync', label: 'Re-sync from Spotify', icon: 'restore' } : null,
     '-', { k: 'del', label: 'Delete playlist', icon: 'trash', danger: true }
   ]);
+  if (k === 'yt-match') matchList(lists.get('pl') || p.trackIds);
+  if (k === 'yt-save') ytExport(lists.get('pl') || p.trackIds, p.name, p.id);
   if (k === 'rename') { const n = await promptText('Rename playlist', p.name); if (n) { p.name = n; await store.savePlaylist(p); renderSidebarPlaylists(); } }
-  if (k === 'cover') pickFile('image/*', async f => { p.image = await imageToDataURL(f, 400); await store.savePlaylist(p); });
+  if (k === 'cover') playlistCoverPicker(p);
   if (k === 'dup') { const np = await store.createPlaylist(p.name + ' (copy)', p.trackIds); renderSidebarPlaylists(); location.hash = '#/playlist/' + np.id; }
   if (k === 'csv') {
     const rows = [['Track Name', 'Artist Name(s)', 'Album Name', 'Release Date', 'Genres', 'Duration (ms)']];
@@ -5578,6 +8976,39 @@ async function playlistMenu(btn, id) {
   if (k === 'del' && await confirmBox('Delete playlist?', `"${esc(p.name)}" will be deleted. Songs stay in your library if they're liked or in other playlists/albums.`, 'Delete', true)) {
     await store.deletePlaylist(id); renderSidebarPlaylists(); location.hash = '#/library/playlists';
   }
+}
+
+// Change a playlist's cover: any cover from its songs (one tap), your own picture, or back to automatic
+async function playlistCoverPicker(p) {
+  const seen = new Set(), arts = [];
+  for (const tid of p.trackIds) {
+    const t = lib.tracks.get(tid), u = t?.artwork;
+    if (!u || seen.has(u)) continue;
+    seen.add(u); arts.push({ u, t });
+  }
+  const cur = p.image || '';
+  const SHOW = 48;
+  const tile = ({ u, t }) => `<button type="button" class="cp ${u === cur ? 'on' : ''}" data-u="${esc(u)}" title="${esc(t.album || t.title)}" aria-label="Use the cover of ${esc(t.album || t.title)}">${cover(u, t.album || t.title)}${u === cur ? `<span class="cp-on">${icon('check')}</span>` : ''}</button>`;
+  const r = await modal(`<h3>Playlist cover</h3><p class="muted">Tap a cover from the songs in "${esc(p.name)}", or use a picture of your own.</p>
+    ${arts.length ? `<div class="cover-pick">${arts.slice(0, SHOW).map(tile).join('')}</div>${arts.length > SHOW ? `<div class="more-wrap"><button type="button" class="more-btn" data-cp-more>Show more <small>${arts.length - SHOW} more</small></button></div>` : ''}` : '<p class="muted tiny">None of these songs has a cover yet.</p>'}
+    <div class="modal-actions cp-acts">${cur ? '<button type="button" class="btn ghost" data-resolve="auto">Automatic</button>' : ''}<button type="button" class="btn" data-resolve="upload">${icon('upload')}Upload a picture</button></div>`, {
+    wide: true, focus: false,
+    onMount: (m, close) => {
+      m.classList.add('cover-modal');
+      m.addEventListener('click', e => {
+        const b = e.target.closest('.cp'); if (b) { close('pick:' + b.dataset.u); return; }
+        const more = e.target.closest('[data-cp-more]');
+        if (more) { m.querySelector('.cover-pick').insertAdjacentHTML('beforeend', arts.slice(SHOW).map(tile).join('')); more.parentElement.remove(); }
+      });
+    }
+  });
+  if (!r) return;
+  if (r === 'upload') return pickFile('image/*', async f => { p.image = await imageToDataURL(f, 400); await store.savePlaylist(p); renderSidebarPlaylists(); toast('Cover changed ✓', 'ok'); });
+  const before = p.image || '';
+  p.image = r === 'auto' ? '' : r.slice(5);
+  if (p.image === before) return;
+  await store.savePlaylist(p); renderSidebarPlaylists();
+  toastUndo(r === 'auto' ? 'Cover set to automatic' : 'Cover changed ✓', async () => { p.image = before; await store.savePlaylist(p); renderSidebarPlaylists(); });
 }
 
 // ================= LIKES =================
@@ -5615,9 +9046,17 @@ function onLikeChanged({ id, liked }) {
       likeTimers.delete(id);
       if (lib.tracks.get(id)?.liked || sections.get('liked') !== sec) return;
       $$(`[data-tsec="liked"] .row[data-id="${sel}"]`).forEach(r => r.classList.add('leaving'));
-      setTimeout(() => { if (sections.get('liked') !== sec) return; sec.tracks = sec.tracks.filter(t => t.id !== id); refreshSection('liked'); markUnliked(); likedCount(); }, 280);
+      setTimeout(() => {
+        if (sections.get('liked') !== sec) return;
+        sec.tracks = sec.tracks.filter(t => t.id !== id);
+        // (the row just goes; everything else stays exactly where it is on screen)
+        if (!dropRow('liked', id)) refreshSection('liked', false, true);
+        else if (!sec.tracks.length) refreshSection('liked');
+        else { const c = $('[data-tsec="liked"] .count'); if (c) refreshSection('liked', false, true); }
+        markUnliked(); likedCount();
+      }, 280);
     }, LIKE_GRACE));
-    else if (!sec.tracks.some(t => t.id === id) && lib.tracks.get(id)) { sec.tracks = [lib.tracks.get(id), ...sec.tracks]; refreshSection('liked'); markUnliked(); }
+    else if (!sec.tracks.some(t => t.id === id) && lib.tracks.get(id)) { sec.tracks = [lib.tracks.get(id), ...sec.tracks]; refreshSection('liked', false, true); markUnliked(); }
   }
   likedCount();
 }
@@ -5641,7 +9080,20 @@ function idsForPlayAct(el) {
   return [];
 }
 
+// Long song titles show 2 lines with "…"; tap one to see all of it for 3 seconds
+function wireTitleReveal() {
+  document.addEventListener('click', e => {
+    const el = e.target.closest?.('.tclamp'); if (!el) return;
+    if (!el.classList.contains('full') && el.scrollHeight <= el.clientHeight + 1) return; // it already fits
+    e.stopPropagation();
+    el.classList.add('full');
+    clearTimeout(el._revealT);
+    el._revealT = setTimeout(() => el.classList.remove('full'), 3000);
+  }, true);
+}
 function wireGlobal() {
+  wireTitleReveal();
+  wirePlaylistDrag();
   document.addEventListener('click', async e => {
     const a = e.target.closest('[data-act]');
     if (!a) return;
@@ -5649,6 +9101,7 @@ function wireGlobal() {
     switch (act) {
       case 'play-row': {
         if (e.target.closest('a')) return; // artist/album links
+        if (e.target.closest('.row-grip') || Date.now() - rowDragged < 400) return; // rearranging, not playing
         if (a.dataset.list === 'pl') notePlaylistPlay(location.hash.split('/')[2]);
         const ids = lists.get(a.dataset.list) || [a.dataset.id];
         const i = +a.dataset.i;
@@ -5679,11 +9132,13 @@ function wireGlobal() {
         const n = norm(a.dataset.name);
         player.playList(store.saved().filter(t => (t.artists?.length ? t.artists : [t.artist]).some(x => norm(x) === n) || norm(mainArtist(t.artist)) === n).map(t => t.id), 0, { shuffle: true }); break;
       }
-      case 'toggle-filters': { const key = a.closest('[data-tsec]').dataset.tsec; fstate[key].open = !fstate[key].open; refreshSection(key); break; }
+      case 'toggle-filters': { const key = a.closest('[data-tsec]').dataset.tsec; fstate[key].open = !fstate[key].open; if (fstate[key].open) fstate[key].sortOpen = false; refreshSection(key); break; }
+      case 'toggle-sort': { const key = a.closest('[data-tsec]').dataset.tsec; fstate[key].sortOpen = !fstate[key].sortOpen; if (fstate[key].sortOpen) fstate[key].open = false; refreshSection(key); break; }
+      case 'f-sort': { const key = a.closest('[data-tsec]').dataset.tsec; fstate[key].sort = a.dataset.v; fstate[key].sortOpen = false; refreshSection(key); break; }
       case 'f-genre': { const key = a.closest('[data-tsec]').dataset.tsec; const f = fstate[key]; const g = a.dataset.g; f.genres = f.genres?.includes(g) ? f.genres.filter(x => x !== g) : [...(f.genres || []), g]; refreshSection(key); break; }
       case 'f-year': { const key = a.closest('[data-tsec]').dataset.tsec; const f = fstate[key]; const y = +a.dataset.y; f.years = f.years?.includes(y) ? f.years.filter(x => x !== y) : [...(f.years || []), y]; refreshSection(key); break; }
       case 'f-flag': { const key = a.closest('[data-tsec]').dataset.tsec; fstate[key][a.dataset.k] = !fstate[key][a.dataset.k]; refreshSection(key); break; }
-      case 'f-clear': { const key = a.closest('[data-tsec]').dataset.tsec; Object.assign(fstate[key], { genres: [], years: [], liked: false, offline: false, q: '' }); refreshSection(key); break; }
+      case 'f-clear': { const key = a.closest('[data-tsec]').dataset.tsec; Object.assign(fstate[key], { genres: [], years: [], from: '', to: '', liked: false, offline: false, q: '' }); refreshSection(key); break; }
       case 'new-playlist': { const n = await promptText('New playlist', '', 'Name', 'Create'); if (n) { const p = await store.createPlaylist(n); renderSidebarPlaylists(); location.hash = '#/playlist/' + p.id; } break; }
       case 'playlist-menu': playlistMenu(a, id); break;
       case 'share-playlist': { const p = lib.playlists.get(id); shareTracks('playlist', p.name, p.trackIds.map(x => lib.tracks.get(x)).filter(Boolean), plCover(p)); break; }
@@ -5693,7 +9148,7 @@ function wireGlobal() {
       case 'album-offline': { const { tracks } = window.__album; pickFile('audio/*,.mp3,.m4a,.flac,.ogg,.opus,.wav', fs => addLocalFiles(fs, { albumHint: tracks }), { multiple: true }); break; }
       case 'save-shared': {
         const { d, tracks } = window.__shared;
-        const saved = await store.upsertTracks(tracks.map(stripTransient));
+        const saved = await store.upsertTracks(tracks.map(t => { const c = stripTransient(t); if (c.shareThumb) c.artwork = ''; delete c.shareThumb; return c; }));
         if (d.k === 'song') { await store.updateTrack(saved[0].id, { liked: true }); toast('Added to Liked Songs'); }
         else { const p = await store.createPlaylist(d.n, saved.map(t => t.id), { source: 'shared by ' + (d.by || 'friend'), image: d.a || '' }); renderSidebarPlaylists(); location.hash = '#/playlist/' + p.id; }
         break;
@@ -5705,7 +9160,9 @@ function wireGlobal() {
       case 'yt-import-mine': ytImportMine(); break;
       case 'yt-resume': resumeUpload(a.dataset.job); break;
       case 'yt-drop': await ya.dropJob(a.dataset.job); rerender(); break;
-      case 'support': e.preventDefault(); supportPopup(true); break;
+      case 'output': e.preventDefault(); outputSheet(); break;
+      case 'help': e.preventDefault(); helpSheet(); break;
+      case 'search-retry': e.preventDefault(); rerender(); break;
       case 'exportify': openExportify(); break;
       case 'sp-liked': spImportLiked(); break;
       case 'sp-playlists': spChoosePlaylists(); break;
@@ -5714,12 +9171,21 @@ function wireGlobal() {
       case 'add-folder': pickFile('', fs => addLocalFiles(fs), { dir: true }); break;
       case 'go-back': goBack(); break;
       case 'voice': e.preventDefault(); openVoice(); break;
+      case 'bz-mix': e.preventDefault(); bazingaMix(); break;
       case 'play-it-album': {
         e.preventDefault(); e.stopPropagation();
-        try { const { tracks } = await meta.albumTracks(id); player.playList(tracks.map(t => (lib.tracks.get(t.id) || store.remember(t)).id), 0, { shuffle: false }); }
-        catch { toast('Couldn\'t load that album right now', 'err'); }
+        a.classList.add('busy');
+        const ts = await warmItAlbum(id);
+        a.classList.remove('busy');
+        if (ts?.length) { nowCtx = { list: null }; player.playList(ts.map(t => t.id), 0, { shuffle: false }); }
+        else toast('Couldn\'t load that album right now', 'err');
         break;
       }
+      case 'save-card-album': e.preventDefault(); e.stopPropagation(); saveCardAlbum(a); break;
+      case 'add-link': e.preventDefault(); addFromLinkDialog(); break;
+      case 'sb-x': { e.preventDefault(); const inp = a.parentElement.querySelector('input'); if (!inp) break; inp.value = ''; inp.focus(); inp.dispatchEvent(new Event('input', { bubbles: true })); break; }
+      case 'apphint-x': try { localStorage.setItem('bz_apphint_x', '1'); } catch { } a.closest('.app-hint')?.remove(); break;
+      case 'save-filtered': saveFilteredAsPlaylist(a.closest('[data-tsec]')?.dataset.tsec); break;
       case 'copy': copyText(a.dataset.v).then(ok => {
         toast(ok ? 'Link copied ✓' : 'Couldn\'t copy — select the link and copy it', ok ? 'ok' : 'err');
         if (ok && a.classList.contains('big')) { a.innerHTML = `${icon('check')}Copied!`; setTimeout(() => { if (a.isConnected) a.innerHTML = `${icon('link')}Copy link`; }, 2000); }
@@ -5746,17 +9212,24 @@ function wireGlobal() {
       case 'art-sort': artistUI.sort = a.dataset.v; artistUI.limit = PAGE_N; redrawArtists(); $$('.az a').forEach(x => x.classList.remove('on')); break;
       case 'yt-backup': ytBackupPicker(); break;
       case 'yt-more': {
-        const k = await menu(a, [{ k: 'match', label: 'Find YouTube matches', icon: 'yt' }, { k: 'save', label: 'Save to YouTube', icon: 'upload' }]);
+        const wide = innerWidth > 700; // on computers the YouTube buttons are already on the page
+        const k = await menu(a, [a.dataset.offline ? { k: 'offline', label: a.dataset.offline, icon: 'offline' } : null, wide ? null : { k: 'match', label: 'Find YouTube matches', icon: 'yt' }, wide ? null : { k: 'save', label: 'Save to YouTube', icon: 'upload' }]);
+        if (k === 'offline') { const { tracks } = window.__album; pickFile('audio/*,.mp3,.m4a,.flac,.ogg,.opus,.wav', fs => addLocalFiles(fs, { albumHint: tracks }), { multiple: true }); }
         if (k === 'match') matchList(lists.get(a.dataset.list) || []);
         if (k === 'save') ytExport(lists.get(a.dataset.list) || [], a.dataset.name, a.dataset.job);
         break;
       }
-      case 'rename-user': { const n = await promptText('Change username', profile.username, 'Username'); if (n) { profile.username = n; await profileChanged(); rerender(); } break; }
+      case 'rename-user': { const n = await promptText('Change your name', profile.username, 'Name'); if (n) { profile.username = n; await profileChanged(); rerender(); } break; }
       case 'remove-pic': profile.picture = ''; await profileChanged(); rerender(); break;
-      case 'sso': e.preventDefault(); if (a.dataset.p === 'email') openAuth(cloud.signedIn() ? 'login' : 'signup'); else startProvider(a.dataset.p); break;
-      case 'sync-now': sync.syncNow().then(() => { const S = sync.state(); toast(S.status === 'synced' ? 'Synced ✓' : S.error || 'Sync failed', S.status === 'synced' ? 'ok' : 'err'); }); break;
-      case 'change-pw': setNewPassword(); break;
-      case 'sign-out': signOutFlow(); break;
+      case 'lock': setLocked(true); break;
+      case 'link-device': linkDeviceDialog(); break;
+      case 'enter-code': { const req = await enterCodeDialog(); if (req) joinFlow(req); break; }
+      case 'sync-leave': syncMenu('leave'); break;
+      case 'dev-rename': deviceAction('rename', id); break;
+      case 'dev-pause': deviceAction('pause', id); break;
+      case 'dev-remove': deviceAction('remove', id); break;
+      case 'sync-forget': syncMenu('forget'); break;
+      case 'sync-now': withSyncProgress('Syncing your music', () => sync.syncNow({ interactive: true })).then(() => { const S = sync.state(); toast(S.cancelled ? 'Sync cancelled' : S.status === 'synced' ? 'Synced ✓' : S.error || 'Sync failed', S.cancelled ? 'info' : S.status === 'synced' ? 'ok' : 'err'); }); break;
       case 'bk-link': try { await backup.linkFile(); rerender(); } catch (err) { if (err.name !== 'AbortError') toast(err.message, 'err'); } break;
       case 'bk-regrant': await backup.regrant(); rerender(); renderBackupNag(); break;
       case 'bk-unlink': await backup.unlinkFile(); rerender(); break;
@@ -5775,11 +9248,14 @@ function wireGlobal() {
   // Faster song switching: look a song up as soon as you rest on it / touch it
   let hoverT = null;
   document.addEventListener('pointerover', e => {
+    const fab = e.target.closest?.('[data-act="play-it-album"]');
+    if (fab) { clearTimeout(hoverT); hoverT = setTimeout(() => warmItAlbum(fab.dataset.id, true), e.pointerType === 'mouse' ? 120 : 0); return; }
     const r = e.target.closest?.('.row[data-id], .qrow [data-qjump]'); if (!r) return;
     clearTimeout(hoverT);
     const id = r.dataset.id || P.queue[+r.dataset.qjump]?.id;
-    if (id) hoverT = setTimeout(() => player.prefetch(id), e.pointerType === 'mouse' ? 220 : 0);
+    if (id) hoverT = setTimeout(() => player.prefetch(id), e.pointerType === 'mouse' ? 220 : 140);
   }, { passive: true });
+  document.addEventListener('pointercancel', () => clearTimeout(hoverT), { passive: true }); // (a touch that turned into a scroll)
   document.addEventListener('pointerout', e => { if (e.target.closest?.('.row')) clearTimeout(hoverT); }, { passive: true });
   // Keyboard: Enter on a row plays it; space toggles playback
   document.addEventListener('keydown', e => {
@@ -5792,7 +9268,8 @@ function wireGlobal() {
     const f = e.target.dataset.f; if (!f) return;
     const key = e.target.closest('[data-tsec]')?.dataset.tsec; if (!key) return;
     fstate[key][f] = e.target.value;
-    if (f === 'q' || f === 'from' || f === 'to') debouncedRefresh(key);
+    if (f === 'from' || f === 'to') { delete fstate[key].years; refreshSection(key); return; }
+    if (f === 'q') debouncedRefresh(key);
     else refreshSection(key);
   });
   document.addEventListener('change', e => {
@@ -5812,6 +9289,20 @@ function wireGlobal() {
 
   on('library', () => { renderSidebarPlaylists(); if (!document.querySelector('.modal-wrap') && !isTyping()) softRefresh(); });
   on('player', renderPlayer);
+  // Hand "what's playing" to your other devices: on every song change and when you pause
+  { let lastId = null, wasOn = false;
+    on('player', () => {
+      const id = player.current()?.id || null, isOn = player.isOn();
+      if (id && id !== lastId) { lastId = id; sync.notePlayer('track'); }
+      if (wasOn && !isOn && !P.loading) sync.notePlayer('pause');
+      wasOn = isOn;
+    }); }
+  // Picked up where you left off on another device (nothing was playing here)
+  on('player-adopted', s => {
+    const t = player.current(); if (!t) return;
+    renderPlayer();
+    toastUndo(`Continue "${displayTitle(t)}" from ${s.device || 'your other device'} ⚡`, () => player.play(), 'Play');
+  });
   on('like', onLikeChanged);
   on('needs-tap', () => { openNP(); requestAnimationFrame(placeDock); });
   on('track-art', ({ id, artwork }) => {
@@ -5828,6 +9319,11 @@ function wireGlobal() {
   // Re-place the video on any size change (window, phone rotation, browser bars)
   const schedulePlace = () => requestAnimationFrame(() => requestAnimationFrame(placeDock));
   window.addEventListener('resize', schedulePlace);
+  // Turning the phone: the browser reports the new size before the new layout has settled, so place it again a few times
+  const afterTurn = () => { schedulePlace(); [120, 300, 600, 1000].forEach(ms => setTimeout(placeDock, ms)); };
+  window.addEventListener('orientationchange', afterTurn);
+  screen.orientation?.addEventListener?.('change', afterTurn);
+  if ('ResizeObserver' in window) { const slotRO = new ResizeObserver(schedulePlace); let slotNow = null; new MutationObserver(() => { const sl = $('#np-slot'); if (sl && sl !== slotNow) { if (slotNow) slotRO.unobserve(slotNow); slotNow = sl; slotRO.observe(sl); } }).observe($('#np'), { childList: true, subtree: true }); }
   window.visualViewport?.addEventListener('resize', schedulePlace);
   if ('ResizeObserver' in window) new ResizeObserver(schedulePlace).observe($('#np'));
   // Yellow fill on every slider as it moves
@@ -5838,36 +9334,40 @@ function wireGlobal() {
 const debouncedRefresh = debounce(k => refreshSection(k, true), 200);
 const isTyping = () => document.activeElement?.matches('input,textarea');
 // Lighter refresh: only re-render sections in place when possible
+// (while the full-screen player covers the page, or the app is in the background, it waits until you're back)
+let libPending = false;
 function softRefresh() {
   const h = location.hash;
   if (/^#\/(search|import|settings|s\/)/.test(h)) return;
+  if (document.hidden || document.body.classList.contains('np-open')) { libPending = true; return; }
   rerender();
 }
+document.addEventListener('visibilitychange', () => { if (!document.hidden && libPending && !document.body.classList.contains('np-open')) { libPending = false; softRefresh(); } });
 
 async function deleteAccount() {
-  const ok = await modal(`<h3>Delete your account?</h3>
-    <p class="muted">This permanently erases <b>${esc(profile.username)}</b> and everything BAZINGA! saved on this device: library, playlists, albums, offline files and on-device backups${cloud.signedIn() ? ', <b>plus your online account and synced music on every device</b>' : ''}. This can't be undone.</p>
-    <form><label class="fld"><span>Type your username to confirm</span><input name="u" required autocomplete="off"></label>
-    <div class="modal-actions"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn danger">Delete everything</button></div></form>`);
+  const ok = await modal(`<h3>Erase this device?</h3>
+    <p class="muted">This permanently erases everything BAZINGA! saved in this browser: library, playlists, albums, offline files and on-device backups.${sync.linked() ? ' Your other synced devices keep their music.' : ''} This can't be undone.</p>
+    <form><label class="fld"><span>Type ERASE to confirm</span><input name="u" required autocomplete="off" autocapitalize="characters"></label>
+    <div class="modal-actions"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn danger">Erase everything</button></div></form>`);
   if (!ok) return;
-  if (ok.u.trim() !== profile.username) return toast('Username didn\'t match — nothing was deleted', 'err');
-  if (cloud.signedIn()) {
-    try { await sync.deleteCloudData(); await cloud.signOut(); }
-    catch (e) { return toast('Couldn\'t delete your cloud account: ' + e.message + ' — nothing was deleted. Try again when online.', 'err'); }
-  }
+  if (ok.u.trim().toUpperCase() !== 'ERASE') return toast('Nothing was erased — type ERASE to confirm', 'err');
+  await sync.leave();
   await wipeDevice();
 }
 
 // ================= SIDEBAR / PROFILE =================
 function renderProfileChip() {
   const S = sync.state();
-  const dot = cloud.signedIn() ? `<i class="sync-dot ${S.status}" title="${S.status === 'synced' ? 'Synced' : S.status === 'syncing' ? 'Syncing…' : S.status === 'error' ? 'Sync problem' : 'Signed in'}"></i>` : '';
+  const dot = sync.linked() ? `<i class="sync-dot ${S.status}" title="${S.status === 'synced' ? 'Synced' : S.status === 'syncing' ? 'Syncing…' : S.status === 'error' ? 'Sync problem' : 'Synced device'}"></i>` : '';
   const html = `<div class="avatar">${profile.picture ? `<img src="${esc(profile.picture)}" alt="" referrerpolicy="no-referrer">` : esc(profile.username[0].toUpperCase())}${dot}</div><span>${esc(profile.username)}</span>`;
   $$('.profile-chip').forEach(el => el.innerHTML = html);
 }
 function renderSidebarPlaylists() {
   const el = $('#side-pl'); if (!el) return;
   const pls = [...lib.playlists.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const sig = pls.map(p => p.id + '\u0001' + p.name + '\u0001' + (plCover(p) || '').slice(0, 200)).join('\u0002');
+  if (el.dataset.sig === sig && el.firstChild) return; // nothing in the sidebar changed (most library changes)
+  el.dataset.sig = sig;
   el.innerHTML = `<a href="#/library/liked" class="spl">${likedCover('sm')}<span>Liked Songs</span></a>` +
     pls.map(p => `<a href="#/playlist/${p.id}" class="spl">${cover(plCover(p), p.name, 'sm')}<span>${esc(p.name)}</span></a>`).join('');
 }
@@ -5877,7 +9377,7 @@ async function renderBackupNag() {
   const lastD = await kv.get('lastDownload');
   const n = store.saved().length;
   if (st === 'needs-permission') el.innerHTML = `<div class="nag">${icon('restore')}<span>Auto-backup to your file is paused.</span><button class="btn sm primary" data-act="bk-regrant">Resume</button></div>`;
-  else if (!backup.fsSupported && n > 20 && (!lastD || Date.now() - lastD > 7 * 864e5)) el.innerHTML = `<div class="nag">${icon('restore')}<span>Keep your library safe — save a backup file to this device.</span><button class="btn sm primary" data-act="bk-nag-dl">Save backup</button><button class="ib sm" data-act="bk-nag-x" aria-label="Dismiss">${icon('close')}</button></div>`;
+  else if (!backup.fsSupported && n > 20 && (!lastD || Date.now() - lastD > 7 * 864e5)) el.innerHTML = `<div class="nag">${icon('restore')}<span>Keep your library safe — save a backup file to this device.</span><button class="btn sm primary" data-act="bk-nag-dl">Save backup</button><button class="ib sm nag-x" data-act="bk-nag-x" aria-label="Dismiss">${icon('close')}</button></div>`;
   else el.innerHTML = '';
 }
 
@@ -5901,64 +9401,166 @@ function wirePlayerUI() {
     if (k === 'open') openNP();
     if (k === 'close') closeNP();
     if (k === 'more') { const t = player.current(); if (t) trackMenu(b, t.id); }
+    if (k === 'sleep') sleepMenu(b);
+    if (k === 'output') outputSheet();
+    if (k === 'retry') { e.stopPropagation(); P.error = ''; player.reloadCurrent(); }
+    if (k === 'fix') { e.stopPropagation(); closeNP('nav'); location.hash = '#/settings/yt-match'; }
+    if (k === 'setlink') { e.stopPropagation(); const t = player.current(); if (t) db.get('ytcache', t.id).then(c => setYTLink(t, P.mode, c || {})); }
     if (k === 'mute') player.setVolume(P.volume > 0 ? 0 : 0.8);
     if (k === 'artist') { const t = player.current(); if (t) { closeNP('nav'); location.hash = '#/artist/' + encodeURIComponent(mainArtist(t.artist)); } }
     if (k === 'album') { const t = player.current(); if (t) { closeNP('nav'); gotoAlbum(t); } }
-    if (k === 'dock-size') { document.body.classList.toggle('dock-big'); placeDock(); }
+    if (k === 'dock-size') { document.body.classList.toggle('dock-big'); dockSizeLabel(); try { localStorage.setItem('bz_dock_big', document.body.classList.contains('dock-big') ? '1' : ''); } catch { } placeDock(); }
   };
-  bar.addEventListener('click', handle); np.addEventListener('click', handle);
+  const head = $('#np-head');
+  bar.addEventListener('click', handle); np.addEventListener('click', handle); head.addEventListener('click', handle);
   $('#yt-dock').addEventListener('click', handle);
-  for (const r of $$('.seek')) {
-    r.addEventListener('input', () => { seeking = true; $$('.t-now').forEach(x => x.textContent = fmtTime(r.value * P.duration / 1000)); });
-    r.addEventListener('change', () => { player.seek(r.value * P.duration / 1000); seeking = false; });
-  }
+  for (const r of $$('.seek')) wireSeek(r);
   $$('.vol').forEach(v => v.addEventListener('input', () => player.setVolume(+v.value)));
-  // Swipe down to close now-playing on phones
-  let y0 = null;
-  // Scroll from anywhere: a swipe or mouse wheel on the top bar / cover scrolls the page below it.
-  // Swiping DOWN there while the page is at the top closes the player.
-  let yLast = null, fwd = false;
-  np.addEventListener('touchstart', e => {
-    const onHead = e.target.closest('.np-top, .np-media.art');
-    y0 = onHead ? e.touches[0].clientY : null; yLast = y0; fwd = false;
-  }, { passive: true });
-  np.addEventListener('touchmove', e => {
-    if (y0 === null) return;
-    const y = e.touches[0].clientY, sc = np.querySelector('.np-scroll');
-    const dy = yLast - y; yLast = y;
-    if (sc && (dy > 0 || sc.scrollTop > 0 || fwd)) { fwd = true; sc.scrollTop += dy; }
-  }, { passive: true });
-  $('#yt-dock').addEventListener('wheel', e => {
-    if (!document.body.classList.contains('np-open')) return;
-    const sc = np.querySelector('.np-scroll'); if (sc) { e.preventDefault(); sc.scrollTop += e.deltaY; }
-  }, { passive: false });
-  np.addEventListener('wheel', e => {
-    if (e.ctrlKey || e.target.closest('.np-scroll, .np-queue, .modal-wrap, .menu')) return;
-    const sc = np.querySelector('.np-scroll'); if (!sc) return;
-    e.preventDefault(); sc.scrollTop += e.deltaY;
-  }, { passive: false });
+  wireSwipeClose();
+  let headDark = false;
+  window.addEventListener('scroll', () => { const d = scrollY > 8; if (d !== headDark) { headDark = d; head.classList.toggle('scrolled', d); } }, { passive: true });
+  try { history.scrollRestoration = 'manual'; } catch { }
+  try { if (localStorage.getItem('bz_dock_big')) document.body.classList.add('dock-big'); } catch { }
+  dockSizeLabel();
   try { if (localStorage.getItem('bz_dock_min')) document.body.classList.add('dock-min'); if (localStorage.getItem('bz_npq') !== '0') document.body.classList.add('np-q'); if (localStorage.getItem('bz_lyr')) document.body.classList.add('np-lyr'); } catch { }
   dockMinLabel();
   // Buttons outside the player (e.g. "Jump back in" on Home)
   document.addEventListener('click', e => { const l = e.target.closest('[data-artist-search]'); if (l) { lastSearch.q = l.dataset.artistSearch; } });
+  // About to open an artist? Start fetching their photo now, so it's there when the page opens
+  const warmArtist = e => {
+    const l = e.target.closest?.('a[href^="#/artist/"]'); if (!l) return;
+    let name = ''; try { name = decodeURIComponent(l.getAttribute('href').slice(9)); } catch { return; }
+    if (name && !meta.artistPictureNow(name)) meta.artistPicture(name, true).then(pic => { if (pic) { const i = new Image(); i.src = sized(pic, 600); } });
+  };
+  document.addEventListener('pointerover', warmArtist, { passive: true });
+  document.addEventListener('touchstart', warmArtist, { passive: true });
   document.addEventListener('click', e => { const b = e.target.closest('[data-p-ext]'); if (!b) return; if (b.dataset.pExt === 'toggle') player.toggle(); if (b.dataset.pExt === 'open') openNP(); });
-  np.addEventListener('touchend', e => { if (y0 !== null && !fwd && e.changedTouches[0].clientY - y0 > 110) closeNP(); y0 = null; });
 }
-let seeking = false;
+// Pull down to close the full-screen player (phones/tablets).
+// Works from anywhere in the player while it's scrolled to the top: the top bar, the cover, the
+// song info, the controls, and the upper part of the video (a touch strip over it, since the video
+// frame itself swallows touches; tapping that strip plays/pauses like tapping the video).
+// The player follows your finger; let go far enough (or flick) and it closes, otherwise it springs back.
+// Sliders, the queue list (when scrolled), lyrics and text boxes keep their own gestures.
+function wireSwipeClose() {
+  const body = document.body;
+  const dock = $('#yt-dock');
+  if (!dock.querySelector('.np-grab')) dock.insertAdjacentHTML('beforeend', '<div class="np-grab" aria-hidden="true"></div>');
+  let g = null;
+  const setPull = y => body.style.setProperty('--np-pull', Math.max(0, y) + 'px');
+  const skip = t => t.closest('.seek, .vol, input, textarea, select, .np-lyrics, .menu, .modal-wrap, .grip, .qrow')
+    || (t.closest('.np-q-body') && t.closest('.np-q-body').scrollTop > 0)
+    || (t.closest('#yt-dock') && !t.closest('.np-grab'));
+  const atTop = () => (window.scrollY || document.documentElement.scrollTop || 0) <= 1;
+  const start = e => {
+    g = null;
+    if (!body.classList.contains('np-open') || e.touches.length !== 1 || skip(e.target) || !atTop()) return;
+    const t = e.touches[0];
+    g = { x: t.clientX, y: t.clientY, t: Date.now(), dy: 0, on: false, grab: !!e.target.closest('.np-grab') };
+  };
+  const move = e => {
+    if (!g) return;
+    const t = e.touches[0], dx = t.clientX - g.x, dy = t.clientY - g.y;
+    if (!g.on) {
+      if (Math.abs(dy) < 8 && Math.abs(dx) < 8) return;
+      if (dy <= 0 || Math.abs(dx) > Math.abs(dy) || !atTop()) { g = null; return; } // scrolling up / sideways: not ours
+      g.on = true; body.classList.add('np-pulling'); body.classList.remove('np-springing');
+    }
+    if (e.cancelable) e.preventDefault(); // no page bounce / pull-to-refresh while pulling
+    g.dy = dy; setPull(dy < 140 ? dy : 140 + (dy - 140) * 0.7);
+  };
+  const end = () => {
+    if (!g) return;
+    const was = g; g = null;
+    if (!was.on) {
+      if (was.grab) player.toggle(); // a plain tap on the video strip = tap on the video
+      return;
+    }
+    const v = was.dy / Math.max(1, Date.now() - was.t); // px per ms
+    body.classList.remove('np-pulling'); body.classList.add('np-springing');
+    if (was.dy > 120 || (was.dy > 45 && v > 0.55)) {
+      setPull(innerHeight);
+      setTimeout(() => { closeNP(); body.classList.remove('np-springing'); setPull(0); }, 220);
+    } else {
+      setPull(0);
+      setTimeout(() => body.classList.remove('np-springing'), 260);
+    }
+  };
+  for (const el of [$('#np'), $('#np-head'), dock]) {
+    el.addEventListener('touchstart', start, { passive: true });
+    el.addEventListener('touchmove', move, { passive: false });
+    el.addEventListener('touchend', end, { passive: true });
+    el.addEventListener('touchcancel', () => { if (g?.on) { g.dy = 0; end(); } g = null; }, { passive: true });
+  }
+}
+// The yellow progress bar pauses its updates only while a finger/mouse is actually dragging it.
+// Before, a drag that never "finished" (the page scrolled instead, the bar was redrawn when the next
+// song started, or the browser cancelled the touch) left it frozen while the music kept playing.
+let seeking = null; // the slider being dragged, or null
+let seekIdle = null;
+function endSeek(r, commit) {
+  if (seeking !== r) return;
+  clearTimeout(seekIdle);
+  seeking = null;
+  if (commit && P.duration) player.seek(r.value * P.duration / 1000);
+  renderTime();
+}
+function wireSeek(r) {
+  if (!r || r._wired) return; r._wired = true;
+  r.addEventListener('input', () => {
+    seeking = r;
+    const t = fmtTime(r.value * P.duration / 1000);
+    (r.closest('.pb-seek, .np-seek')?.querySelectorAll('.t-now') || []).forEach(x => x.textContent = t);
+    clearTimeout(seekIdle); seekIdle = setTimeout(() => endSeek(r, true), 1500); // safety net
+  });
+  r.addEventListener('change', () => endSeek(r, true));
+  ['pointercancel', 'touchcancel', 'blur'].forEach(ev => r.addEventListener(ev, () => endSeek(r, false)));
+  ['pointerup', 'touchend'].forEach(ev => r.addEventListener(ev, () => setTimeout(() => endSeek(r, true), 0)));
+}
 // Full-screen player. Opening it adds a history step, so the phone's Back button/gesture closes it
 // instead of leaving the page. Any navigation closes it properly (the video goes back to its corner).
 function openNP() {
   if (!player.current()) return;
+  if (document.body.classList.contains('np-closing')) finishCloseNP();
   const was = document.body.classList.contains('np-open');
+  if (!was) window.scrollTo(0, 0);
   document.body.classList.add('np-open'); renderNP(true); requestAnimationFrame(placeDock); setTimeout(placeDock, 320);
   if (!was && !history.state?.bzNP) { try { history.pushState({ bzNP: 1 }, ''); } catch { } }
   saveSpotSoon();
 }
+// Closing slides the sheet down in one smooth move: what's on screen stays exactly where it is (no jump
+// back to the top), the video rides down with the sheet, and it's only moved to its corner once the
+// slide has finished (resizing the YouTube player mid-animation is what made closing stutter).
+let npCloseT = 0;
 function closeNP(how = 'ui') {
-  const was = document.body.classList.contains('np-open');
-  document.body.classList.remove('np-open'); placeDock(); saveSpotSoon();
+  const body = document.body, was = body.classList.contains('np-open');
+  if (was) {
+    const sc = window.scrollY || 0;
+    const dock = $('#yt-dock');
+    const r = dock.classList.contains('in-np') && dock.classList.contains('show') ? dock.getBoundingClientRect() : null;
+    body.classList.add('np-closing');
+    body.classList.remove('np-open', 'np-pulling');
+    const scr = $('#np .np-scroll'); if (scr && sc) scr.scrollTop = sc;
+    if (sc) window.scrollTo(0, 0);
+    if (r) {
+      dock.classList.add('np-leaving');
+      Object.assign(dock.style, { position: 'fixed', left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px', right: 'auto', bottom: 'auto', transform: 'none' });
+      void dock.offsetWidth;
+      dock.style.transform = `translate3d(0, ${Math.max(0, innerHeight - r.top)}px, 0)`;
+    }
+    clearTimeout(npCloseT); npCloseT = setTimeout(finishCloseNP, 330);
+  } else placeDock();
+  saveSpotSoon();
   if (!was || how === 'pop' || !history.state?.bzNP) return;
   if (how === 'ui') history.back(); else { try { history.replaceState(null, ''); } catch { } }
+}
+function finishCloseNP() {
+  clearTimeout(npCloseT);
+  document.body.classList.remove('np-closing');
+  const dock = $('#yt-dock');
+  if (dock.classList.contains('np-leaving')) { dock.classList.remove('np-leaving', 'in-np'); dock.removeAttribute('style'); }
+  placeDock();
+  if (libPending) { libPending = false; softRefresh(); } // library changes that happened while the player covered the page
 }
 window.addEventListener('popstate', e => { if (document.body.classList.contains('np-open') && !e.state?.bzNP) closeNP('pop'); });
 function toggleQueue() {
@@ -5972,6 +9574,52 @@ function dockMinLabel() {
   const min = document.body.classList.contains('dock-min');
   b.setAttribute('aria-label', min ? 'Show video' : 'Minimize video'); b.title = min ? 'Show video' : 'Minimize';
 }
+// The resize arrow points up while the video is small (make it bigger) and down while it's big
+function dockSizeLabel() {
+  const b = $('[data-p="dock-size"]'); if (!b) return;
+  const big = document.body.classList.contains('dock-big');
+  b.setAttribute('aria-label', big ? 'Smaller video' : 'Bigger video'); b.title = big ? 'Smaller' : 'Bigger';
+}
+// ---------- Sleep timer (full-screen player, next to ⋯) ----------
+// Pick a time and the music fades out gently and pauses, or stop at the end of the current song.
+let sleepAt = 0, sleepT = null, sleepTick = null;
+const sleepLeft = () => sleepAt ? Math.max(0, sleepAt - Date.now()) : 0;
+const fmtLeft = ms => { const m = Math.ceil(ms / 60e3); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60 ? (m % 60) + ' min' : ''}`.trim() : `${m} min`; };
+function sleepBtn() {
+  const b = $('#np-head .sleep-np'); if (!b) return;
+  const on = !!sleepAt || player.stopsAfterSong();
+  b.classList.toggle('on', on);
+  const label = sleepAt ? `Sleep timer: ${fmtLeft(sleepLeft())} left` : player.stopsAfterSong() ? 'Sleep timer: stops after this song' : 'Sleep timer';
+  b.setAttribute('aria-label', label); b.title = label;
+}
+function clearSleep(quiet) {
+  clearTimeout(sleepT); clearInterval(sleepTick); sleepAt = 0; player.setStopAfterSong(false); player.cancelFade(); sleepBtn();
+  if (!quiet) toast('Sleep timer off');
+}
+function setSleep(min) {
+  clearSleep(true);
+  if (min === 'song') { player.setStopAfterSong(true); sleepBtn(); toast('Music stops after this song 🌙', 'ok'); return; }
+  sleepAt = Date.now() + min * 60e3;
+  // fade over the last 8 seconds, then pause
+  sleepT = setTimeout(() => player.fadeOutAndPause(8000), Math.max(0, min * 60e3 - 8000));
+  sleepTick = setInterval(sleepBtn, 30e3);
+  sleepBtn();
+  toast(`Sleep timer: music stops in ${fmtLeft(min * 60e3)} 🌙`, 'ok');
+}
+async function sleepMenu(btn) {
+  const active = sleepAt ? `${fmtLeft(sleepLeft())} left` : player.stopsAfterSong() ? 'Stops after this song' : '';
+  const k = await menu(btn, [
+    { header: `${icon('moon')} Sleep timer${active ? ` · <b>${active}</b>` : ''}` },
+    ...[5, 10, 15, 30, 45, 60, 90].map(m => ({ k: String(m), label: m >= 60 ? `${m / 60 === 1 ? '1 hour' : m / 60 + ' hours'}` : `${m} minutes`, icon: 'timer' })),
+    { k: 'song', label: 'End of this song', icon: 'disc' },
+    (sleepAt || player.stopsAfterSong()) ? '-' : null,
+    (sleepAt || player.stopsAfterSong()) ? { k: 'off', label: 'Turn off sleep timer', icon: 'close', danger: true } : null
+  ]);
+  if (!k) return;
+  if (k === 'off') clearSleep();
+  else setSleep(k === 'song' ? 'song' : +k);
+}
+on('sleep-done', () => { clearTimeout(sleepT); clearInterval(sleepTick); sleepAt = 0; sleepBtn(); toast('Sleep timer: music paused. Good night 🌙'); });
 function toggleNPQueue() {
   const on = !document.body.classList.contains('np-q');
   document.body.classList.toggle('np-q', on);
@@ -5986,22 +9634,31 @@ function renderPlayer() {
   const t = player.current();
   if (t && P.playing && t.id !== lastPlayedId) { lastPlayedId = t.id; kv.get('plays').then(n => kv.set('plays', (n || 0) + 1)); }
   document.body.classList.toggle('has-track', !!t);
+  // Subtle loading veil over the video / cover while a song is starting
+  document.body.classList.toggle('song-loading', !!t && !!P.loading && !P.error);
+  document.body.classList.toggle('needs-tap', !!P.needsTap);
+  const dl = $('#yt-dock .dl-art');
+  if (dl && t && dl.dataset.src !== (t.artwork || '')) { dl.dataset.src = t.artwork || ''; dl.style.backgroundImage = t.artwork ? `url("${sized(t.artwork, 300).replace(/"/g, '%22')}")` : ''; }
   const bar = $('#playerbar');
-  if (!t) { bar.innerHTML = ''; return; }
+  if (!t) { bar.innerHTML = ''; bar.dataset.key = ''; timeElsStale(); return; }
+  // Play/pause/buffering only touch the play button — the rest of the bar is left alone (instant, no flicker)
+  const key = [t.id, t.artwork, displayTitle(t), t.artist, t.liked && !t.transient, P.error, P.mode, P.source, P.shuffle, P.repeat, document.body.classList.contains('queue-open'), P.volume > 0].join('|');
+  if (bar.dataset.key === key && bar.firstElementChild) { patchPlayButtons(); playerTail(t); return; }
+  bar.dataset.key = key;
   const modeBtns = `<div class="seg" role="group" aria-label="Playback version">
     <button data-p="mode" data-m="video" class="${P.mode === 'video' ? 'on' : ''}" title="Music video">${icon('video')}<span>Video</span></button>
     <button data-p="mode" data-m="audio" class="${P.mode === 'audio' ? 'on' : ''}" title="Audio only">${icon('audio')}<span>Audio</span></button></div>`;
   bar.innerHTML = `<div class="pb-progress"><i></i></div>
     <div class="pb-left" data-p="open">
       ${cover(t.artwork, t.title, 'pb-art')}
-      <div class="pb-meta"><div class="pb-title">${esc(displayTitle(t))}</div><div class="pb-artist">${P.error ? `<span class="err-text">${esc(P.error)}</span>` : esc(t.artist)}</div></div>
+      <div class="pb-meta"><div class="pb-title">${esc(displayTitle(t))}</div><div class="pb-artist">${P.error ? errHTML(P.error, true) : esc(t.artist)}</div></div>
       <button class="ib like ${t.liked && !t.transient ? 'on' : ''}" data-p="like" aria-label="Like">${icon(t.liked && !t.transient ? 'heartFill' : 'heart')}</button>
     </div>
     <div class="pb-center">
       <div class="pb-ctrls">
         <button class="ib hide-sm ${P.shuffle ? 'on' : ''}" data-p="shuffle" aria-label="Shuffle">${icon('shuffle')}</button>
         <button class="ib pb-prev" data-p="prev" aria-label="Previous">${icon('prev')}</button>
-        <button class="play-btn ${P.loading ? 'busy' : ''}" data-p="toggle" aria-label="${P.playing ? 'Pause' : 'Play'}">${icon(P.playing ? 'pause' : 'play')}</button>
+        <button class="play-btn ${P.loading ? 'busy' : ''}" data-p="toggle" data-on="${player.isOn() ? 1 : 0}" aria-label="${player.isOn() ? 'Pause' : 'Play'}">${icon(player.isOn() ? 'pause' : 'play')}</button>
         <button class="ib" data-p="next" aria-label="Next">${icon('next')}</button>
         <button class="ib hide-sm ${P.repeat !== 'off' ? 'on' : ''}" data-p="repeat" aria-label="Repeat">${icon('repeat')}${P.repeat === 'one' ? '<b class="r1">1</b>' : ''}</button>
       </div>
@@ -6009,18 +9666,30 @@ function renderPlayer() {
     </div>
     <div class="pb-right hide-sm">
       ${P.source === 'local' ? `<span class="badge">${icon('offline')}Offline file</span>` : modeBtns}
+      <button class="ib out-btn" data-p="output" aria-label="Play on… (speakers, Bluetooth)" title="Play on… (speakers, Bluetooth)">${icon('speaker')}</button>
       <button class="ib ${document.body.classList.contains('queue-open') ? 'on' : ''}" data-p="queue" aria-label="Queue">${icon('queue')}</button>
       <button class="ib" data-p="mute" aria-label="Mute">${icon(P.volume > 0 ? 'volume' : 'mute')}</button>
       <input type="range" class="vol" min="0" max="1" step="0.01" value="${P.volume}" aria-label="Volume">
     </div>`;
-  bar.querySelector('.seek')?.addEventListener('input', e => { seeking = true; }, { once: false });
+  timeElsStale();
   const s = bar.querySelector('.seek');
-  if (s) { s.addEventListener('input', () => { seeking = true; bar.querySelector('.t-now').textContent = fmtTime(s.value * P.duration / 1000); }); s.addEventListener('change', () => { player.seek(s.value * P.duration / 1000); seeking = false; }); }
+  if (s) wireSeek(s);
   bar.querySelector('.vol')?.addEventListener('input', e => player.setVolume(+e.target.value));
   bar.querySelector('.vol')?.style.setProperty('--p', (P.volume * 100) + '%');
   renderTime();
+  playerTail(t);
+}
+// Flip every play button in place (player bar + full screen)
+function patchPlayButtons() {
+  const on = player.isOn() ? '1' : '0';
+  for (const b of $$('.play-btn[data-p="toggle"]')) {
+    b.classList.toggle('busy', !!P.loading);
+    if (b.dataset.on !== on) { b.dataset.on = on; b.innerHTML = icon(on === '1' ? 'pause' : 'play'); b.setAttribute('aria-label', on === '1' ? 'Pause' : 'Play'); }
+  }
+}
+function playerTail(t) {
   markNow();
-  document.body.classList.toggle('is-playing', P.playing);
+  document.body.classList.toggle('is-playing', player.isOn());
   updateJump();
   if (document.body.classList.contains('np-open')) renderNP();
   if (document.body.classList.contains('queue-open')) renderQueue($('#queue-panel .qp-body'));
@@ -6051,24 +9720,42 @@ function markNow() {
   if (el && (!el.classList.contains('now') || !el.querySelector('.eq'))) { el.classList.add('now'); (el.querySelector('.row-num .cover') || el.querySelector('.row-num')).insertAdjacentHTML('beforeend', '<span class="eq"><i></i><i></i><i></i></span>'); }
 }
 
+// Runs twice a second for as long as the app is open, so it stays cheap: the few elements it updates are
+// looked up once (again only after the player bar / full-screen player is rebuilt), and nothing is
+// written when the value on screen wouldn't change.
+let timeEls = null, timeLast = '';
+const timeElsStale = () => { timeEls = null; timeLast = ''; };
 function renderTime() {
-  const pct = P.duration ? Math.min(1, P.time / P.duration) : 0;
-  $$('.pb-progress i').forEach(i => i.style.width = (pct * 100) + '%');
+  if (seeking && !seeking.isConnected) { clearTimeout(seekIdle); seeking = null; } // the bar was redrawn mid-drag
+  if (!timeEls || (timeEls.any && !timeEls.any.isConnected)) {
+    timeEls = { prog: $$('.pb-progress i'), seek: $$('.seek'), now: $$('.t-now'), dur: $$('.t-dur') };
+    timeEls.any = timeEls.prog[0] || timeEls.seek[0] || null;
+    timeLast = '';
+  }
+  if (document.hidden) return; // nobody's looking; it catches up the moment the app is visible
+  const pct = P.duration ? Math.max(0, Math.min(1, (P.time || 0) / P.duration)) : 0;
+  const pctS = (pct * 100).toFixed(2), nowS = fmtTime(P.time), durS = fmtTime(P.duration);
+  const sig = pctS + '|' + nowS + '|' + durS + '|' + !!seeking;
+  if (sig === timeLast) return;
+  timeLast = sig;
+  for (const i of timeEls.prog) i.style.width = pctS + '%';
   if (seeking) return;
-  $$('.seek').forEach(s => { s.value = Math.round(pct * 1000); s.style.setProperty('--p', (pct * 100).toFixed(2) + '%'); });
-  $$('.t-now').forEach(x => x.textContent = fmtTime(P.time));
-  $$('.t-dur').forEach(x => x.textContent = fmtTime(P.duration));
+  for (const s of timeEls.seek) { s.value = Math.round(pct * 1000); s.style.setProperty('--p', pctS + '%'); }
+  for (const x of timeEls.now) if (x.textContent !== nowS) x.textContent = nowS;
+  for (const x of timeEls.dur) if (x.textContent !== durS) x.textContent = durS;
 }
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { timeLast = ''; renderTime(); } });
 
 let qDragging = false;
 // Full-screen player. The first render builds the page; after that (play/pause, like,
 // shuffle…) only the parts that changed are patched, so the video slot, the lyrics
 // and your scroll position never jump or reload.
+const npTags = t => `${genreOf(t) ? `<span class="pill">${esc(genreOf(t))}</span>` : ''}${t.year ? `<span class="pill">${t.year}</span>` : ''}${t.durationMs ? `<span class="pill">${fmtDur(t.durationMs)}</span>` : ''}`;
 const npLike = t => `<button class="ib lg like ${t.liked && !t.transient ? 'on' : ''}" data-p="like" aria-label="Like">${icon(t.liked && !t.transient ? 'heartFill' : 'heart')}</button>`;
 const npCtrls = () => `
       <button class="ib lg ${P.shuffle ? 'on' : ''}" data-p="shuffle" aria-label="Shuffle">${icon('shuffle')}</button>
       <button class="ib xl" data-p="prev" aria-label="Previous">${icon('prev')}</button>
-      <button class="play-btn big ${P.loading ? 'busy' : ''}" data-p="toggle" aria-label="${P.playing ? 'Pause' : 'Play'}">${icon(P.playing ? 'pause' : 'play')}</button>
+      <button class="play-btn big ${P.loading ? 'busy' : ''}" data-p="toggle" data-on="${player.isOn() ? 1 : 0}" aria-label="${player.isOn() ? 'Pause' : 'Play'}">${icon(player.isOn() ? 'pause' : 'play')}</button>
       <button class="ib xl" data-p="next" aria-label="Next">${icon('next')}</button>
       <button class="ib lg ${P.repeat !== 'off' ? 'on' : ''}" data-p="repeat" aria-label="Repeat">${icon('repeat')}${P.repeat === 'one' ? '<b class="r1">1</b>' : ''}</button>`;
 function npExtra() {
@@ -6085,16 +9772,11 @@ function npExtra() {
 // Scroll ONLY the scrolling part of the full-screen player (scrollIntoView would also shift the
 // fixed top bar and video frame, leaving the video floating in the wrong place)
 function npScrollTo(el) {
-  const sc = $('#np .np-scroll'); if (!el || !sc) return;
-  const y = sc.scrollTop + el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 8;
-  sc.scrollTo({ top: Math.max(0, y), behavior: 'smooth' });
+  if (!el) return;
+  const headH = $('#np-head')?.offsetHeight || 60;
+  window.scrollTo({ top: Math.max(0, scrollY + el.getBoundingClientRect().top - headH - 8), behavior: 'smooth' });
 }
-// …and if anything ever nudges the frame itself, put it straight back
-document.addEventListener('scroll', e => {
-  const t = e.target;
-  if (t instanceof Element && t.matches('#np, #np .np-layout, #np .np-main') && t.scrollTop) { t.scrollTop = 0; placeDock(); }
-}, true);
-const npNarrow = matchMedia('(max-width: 900px)');
+const npNarrow = matchMedia('(max-width: 900px), (max-height: 520px) and (orientation: landscape)'); // queue below the video on small or sideways phones
 npNarrow.addEventListener?.('change', () => { if (document.body.classList.contains('np-open')) renderNP(true); });
 const npQueueHTML = () => `<aside class="np-queue"><div class="np-q-head"><h3>Up next</h3><span class="muted tiny">Drag ${icon('grip')} to reorder</span><button class="ib sm" data-p="npq" aria-label="Hide queue">${icon('close')}</button></div><div class="np-q-body"></div></aside>`;
 function renderNP(full = false) {
@@ -6106,47 +9788,48 @@ function renderNP(full = false) {
   const narrow = npNarrow.matches;
   const key = `${t.id}|${showVid}|${qOn}|${narrow}|${t.artwork || ''}`;
   if (!full && np.dataset.key === key && np.querySelector('.np-layout')) {
-    np.querySelector('.np-ctrls').innerHTML = npCtrls();
-    np.querySelector('.np-extra').innerHTML = npExtra();
-    np.querySelector('.np-info .like').outerHTML = npLike(t);
-    const err = np.querySelector('.np-err'); err.textContent = P.error || ''; err.hidden = !P.error;
-    const tap = np.querySelector('.np-tap'); if (tap) tap.hidden = !(P.needsTap && showVid);
+    // only rewrite what actually changed; play/pause just flips its button
+    const setIf = (el, html) => { if (el && el._html !== html) { el._html = html; el.innerHTML = html; } };
+    const c = np.querySelector('.np-ctrls'), cs = `${P.shuffle}|${P.repeat}`;
+    if (c.dataset.sig !== cs) { c.dataset.sig = cs; c.innerHTML = npCtrls(); }
+    patchPlayButtons();
+    setIf(np.querySelector('.np-extra'), npExtra());
+    const lk = np.querySelector('.np-info .like'), liked = t.liked && !t.transient;
+    if (lk && lk.classList.contains('on') !== !!liked) lk.outerHTML = npLike(t);
+    const err = np.querySelector('.np-err'); if (err.dataset.e !== (P.error || '')) { err.dataset.e = P.error || ''; err.innerHTML = P.error ? errHTML(P.error) : ''; } err.hidden = !P.error;
     if (qOn) renderQueue(np.querySelector('.np-q-body'));
     renderTime(); placeDock();
     return;
   }
   np.dataset.key = key;
-  const keep = { sc: $('.np-scroll')?.scrollTop || 0, q: $('.np-q-body')?.scrollTop || 0 };
+  const keep = { sc: scrollY || 0, q: $('.np-q-body')?.scrollTop || 0 };
+  $('#np-head').innerHTML = `<button class="ib" data-p="close" aria-label="Close">${icon('down')}</button><div class="np-ctx">Now playing</div><button class="ib lock-np" data-act="lock" aria-label="Lock screen" title="Lock screen">${icon('lock')}</button><span class="np-head-r"><button class="ib out-np" data-p="output" aria-label="Play on… (speakers, Bluetooth)" title="Play on… (speakers, Bluetooth)">${icon('speaker')}</button><button class="ib sleep-np" data-p="sleep" aria-label="Sleep timer" title="Sleep timer">${icon('timer')}</button><button class="ib" data-p="more" aria-label="More">${icon('more')}</button></span>`;
+  sleepBtn();
   // Layout: the top bar and the video/cover stay put; everything below scrolls on its own.
   // On wide screens the queue is a panel on the right with its own scroll.
   np.innerHTML = `<div class="np-bg ${t.artwork ? '' : 'none'}" ${t.artwork ? `style="background-image:url('${esc(sized(t.artwork, 300))}')"` : ''}></div>
     <div class="np-layout ${qOn && !narrow ? 'with-q' : ''}">
     <div class="np-main">
-      <div class="np-top"><button class="ib" data-p="close" aria-label="Close">${icon('down')}</button><div class="np-ctx">Now playing</div><button class="ib" data-p="more" aria-label="More">${icon('more')}</button></div>
       <div class="np-scroll"><div class="np-inner">
         <div class="np-media ${showVid ? 'vid' : 'art'}">${showVid ? '<div id="np-slot" class="np-slot"></div>' : cover(t.artwork, t.title, 'np-art')}</div>
-        <p class="np-tap" ${P.needsTap && showVid ? '' : 'hidden'}>${icon('play')}Tap the video once to start playing</p>
-        <div class="np-info"><div><h2>${esc(displayTitle(t))}</h2><button class="lnk np-artist" data-p="artist">${esc(t.artist)}</button>${t.album ? `<button class="lnk np-album" data-p="album">${icon('disc')}${esc(t.album)}</button>` : ''}</div>
-          ${npLike(t)}</div>
-        <p class="err-text np-err" ${P.error ? '' : 'hidden'}>${esc(P.error || '')}</p>
+        <div class="np-info"><div><h2 class="tclamp">${esc(displayTitle(t))}</h2><button class="lnk np-artist" data-p="artist">${esc(t.artist)}</button>${t.album ? `<button class="lnk np-album" data-p="album">${icon('disc')}${esc(t.album)}</button>` : ''}</div>
+          <div class="np-side">${npLike(t)}<div class="np-tags np-tags-side">${npTags(t)}</div></div></div>
+        <p class="np-err" data-e="${esc(P.error || '')}" ${P.error ? '' : 'hidden'}>${P.error ? errHTML(P.error) : ''}</p>
         <div class="np-seek"><input type="range" class="seek" min="0" max="1000" value="0" aria-label="Seek"><div class="np-times"><span class="t-now">0:00</span><span class="t-dur">0:00</span></div></div>
-        <div class="np-ctrls">${npCtrls()}</div>
+        <div class="np-ctrls" data-sig="${P.shuffle}|${P.repeat}">${npCtrls()}</div>
         <div class="np-extra">${npExtra()}</div>
-        <div class="np-tags">${genreOf(t) ? `<span class="pill">${esc(genreOf(t))}</span>` : ''}${t.year ? `<span class="pill">${t.year}</span>` : ''}${t.durationMs ? `<span class="pill">${fmtDur(t.durationMs)}</span>` : ''}</div>
+        <div class="np-tags np-tags-main">${npTags(t)}</div>
         ${qOn && narrow ? npQueueHTML() : ''}
         <section class="np-lyrics" aria-label="Lyrics"></section>
       </div></div>
     </div>
     ${qOn && !narrow ? npQueueHTML() : ''}
     </div>`;
-  const sk = np.querySelector('.seek');
-  sk.addEventListener('input', () => { seeking = true; np.querySelector('.t-now').textContent = fmtTime(sk.value * P.duration / 1000); });
-  sk.addEventListener('change', () => { player.seek(sk.value * P.duration / 1000); seeking = false; });
+  timeElsStale();
+  wireSeek(np.querySelector('.seek'));
   if (qOn) renderQueue(np.querySelector('.np-q-body'));
   if (document.body.classList.contains('np-lyr')) showLyrics(t);
-  const scr = np.querySelector('.np-scroll');
-  scr.scrollTop = keep.sc;
-  scr.addEventListener('scroll', followScroll, { passive: true });
+  if (keep.sc) window.scrollTo(0, keep.sc);
   const qb = np.querySelector('.np-q-body'); if (qb) qb.scrollTop = keep.q;
   renderTime();
   placeDock();
@@ -6207,52 +9890,51 @@ async function showLyrics(t) {
   }
 }
 
-// The YouTube player lives in one fixed element (moving an iframe would reload it).
-// We just position it over the right slot: the now-playing screen, or a corner mini-dock.
-// The video slot in the full-screen player never scrolls, so this only runs on open/resize.
+// The YouTube player lives in one element at the top of the page (moving an iframe would reload it).
+// In the full-screen player it is placed over the video slot as part of the page, so when the page
+// scrolls the browser moves the video itself — perfectly in step, in every browser, no script per frame.
+// Otherwise it sits in its corner mini-dock.
 function placeDock() {
   const dock = $('#yt-dock');
+  if (dock.classList.contains('np-leaving')) return; // sliding away with the full-screen player
   const vis = P.source === 'yt' && !!player.current();
   dock.classList.toggle('show', vis);
-  if (!vis) { dockGeo = null; return; }
+  if (!vis) return;
   const slot = document.body.classList.contains('np-open') ? $('#np-slot') : null;
   if (slot) {
-    // Measure once (open / resize / re-render); scrolling then only moves the video with a
-    // GPU transform — no layout work per frame, so it glides with the page.
-    const sc = $('#np .np-scroll'), r = slot.getBoundingClientRect(), sr = sc.getBoundingClientRect();
-    dockGeo = { left: r.left, top: r.top + sc.scrollTop, w: r.width, h: r.height, clipTop: sr.top, clipBottom: sr.bottom, sc };
-    Object.assign(dock.style, { left: '0px', top: '0px', width: r.width + 'px', height: r.height + 'px', right: 'auto', bottom: 'auto' });
+    const r = slot.getBoundingClientRect();
+    const st = dock.style, L = (r.left + scrollX) + 'px', T = (r.top + scrollY) + 'px', W = r.width + 'px', H = r.height + 'px'; // exact, so the video sits flush in its frame
+    if (st.left !== L || st.top !== T || st.width !== W || st.height !== H) Object.assign(st, { left: L, top: T, width: W, height: H, right: 'auto', bottom: 'auto' });
     dock.classList.add('in-np');
-    followScroll();
-  } else {
-    dockGeo = null;
+  } else if (dock.classList.contains('in-np') || dock.hasAttribute('style')) {
     dock.classList.remove('in-np');
     dock.removeAttribute('style');
   }
-}
-let dockGeo = null, followRaf = 0;
-function followScroll() {
-  if (!dockGeo || followRaf) return;
-  followRaf = requestAnimationFrame(() => {
-    followRaf = 0;
-    const g = dockGeo; if (!g) return;
-    const dock = $('#yt-dock');
-    const y = g.top - g.sc.scrollTop;
-    const cutTop = Math.max(0, g.clipTop - y), cutBottom = Math.max(0, y + g.h - g.clipBottom);
-    if (cutTop >= g.h - 2 || cutBottom >= g.h - 2 || g.w < 10) { dock.style.visibility = 'hidden'; return; }
-    dock.style.visibility = '';
-    dock.style.transform = `translate3d(${g.left}px, ${y}px, 0)`;
-    dock.style.clipPath = cutTop || cutBottom ? `inset(${cutTop}px 0 ${cutBottom}px 0 round ${cutTop ? 0 : 16}px ${cutTop ? 0 : 16}px ${cutBottom ? 0 : 16}px ${cutBottom ? 0 : 16}px)` : '';
-  });
+  // the back-to-top button sits just to the left of the corner video (desktop)
+  if (!slot) requestAnimationFrame(() => { const on = dock.classList.contains('show'); document.body.style.setProperty('--dockh', (on ? dock.offsetHeight : 0) + 'px'); document.body.style.setProperty('--dockw', (on ? dock.offsetWidth : 0) + 'px'); });
 }
 
+// Save the whole queue (BAZINGA! mix or a shuffled queue) as a new playlist, in the order it plays
+async function saveQueueAsPlaylist() {
+  const ids = P.queue.map(q => q.id).filter(id => lib.tracks.has(id));
+  if (!ids.length) return;
+  const day = new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const name = await promptText('Save queue as a playlist', `${P.origin === 'mix' ? 'My BAZINGA! Mix' : 'Shuffle'} · ${day}`, 'Playlist name', 'Save');
+  if (!name) return;
+  const transient = ids.map(id => lib.tracks.get(id)).filter(t => t.transient);
+  if (transient.length) await store.upsertTracks(transient.map(t => { const x = stripTransient(t); delete x.mix; return x; }));
+  const pl = await store.createPlaylist(name, ids, { source: 'Saved from your queue' });
+  renderSidebarPlaylists();
+  toastUndo(`Saved "${name}" · ${ids.length} songs`, () => { closeNP('nav'); location.hash = '#/playlist/' + pl.id; }, 'Open');
+}
 function renderQueue(el, force = false) {
   if (!el || qDragging) return;
   const cur = player.current();
   if (!cur) { el.innerHTML = '<p class="muted pad">Nothing playing. Pick a song to start.</p>'; el.dataset.sig = ''; return; }
   // Skip the (expensive) rebuild when nothing in the queue changed — play/pause/buffering don't touch it
   const limit = +el.dataset.limit || 100;
-  const sig = `${cur.id}|${P.cursor}|${P.queue.length}|${limit}|` + P.queue.slice(P.cursor, P.cursor + limit + 1).map(q => q.id + (q.user ? '*' : '')).join(',');
+  const canSave = player.queueIsNew();
+  const sig = `${cur.id}|${P.cursor}|${P.queue.length}|${limit}|${canSave}|` + P.queue.slice(P.cursor, P.cursor + limit + 1).map(q => q.id + (q.user ? '*' : '')).join(',');
   if (!force && el.dataset.sig === sig && el.firstChild) return;
   el.dataset.sig = sig;
   const total = P.queue.length - P.cursor - 1;
@@ -6260,7 +9942,7 @@ function renderQueue(el, force = false) {
   const row = q => { const t = lib.tracks.get(q.id); if (!t) return ''; return `<div class="qrow ${q.user ? 'user' : ''}" data-qi="${q.i}">
       <span class="grip" title="Drag to reorder">${icon('grip')}</span>${cover(t.artwork, t.title, 'sm')}<div class="row-main" data-qjump="${q.i}"><div class="row-title">${esc(displayTitle(t))}${q.user ? '<span class="qtag">queued</span>' : ''}</div><div class="row-sub">${esc(t.artist)}</div></div>
       <button class="ib sm" data-qrm="${q.i}" aria-label="Remove from queue" title="Remove">${icon('close')}</button></div>`; };
-  el.innerHTML = `<div class="q-h">Now playing</div><div class="qrow now">${cover(cur.artwork, cur.title, 'sm')}<div class="row-main"><div class="row-title">${esc(displayTitle(cur))}</div><div class="row-sub">${esc(cur.artist)}</div></div></div>
+  el.innerHTML = `<div class="q-h">Now playing${canSave ? `<button class="ib q-save" data-qsave aria-label="Save this queue as a new playlist" title="Save this queue as a playlist">${icon('plus')}</button>` : ''}</div><div class="qrow now">${cover(cur.artwork, cur.title, 'sm')}<div class="row-main"><div class="row-title">${esc(displayTitle(cur))}</div><div class="row-sub">${esc(cur.artist)}</div></div></div>
     ${after.length ? `<div class="q-h">Next up <span>${after.some(q => q.user) ? '<button class="lnk" data-qclear>Clear queued</button>' : ''}</span></div><div class="qlist">${after.map(row).join('')}</div>`
       : `<p class="muted tiny pad">Nothing after this song. ${settings.autoplay === 'off' ? 'Use ⋯ → "Add to queue" on any song.' : 'Autoplay picks up from here.'}</p>`}
     ${total > after.length ? `<button class="more-btn" data-qmore>Show more <small>${total - after.length} more</small></button>` : ''}`;
@@ -6270,6 +9952,7 @@ function renderQueue(el, force = false) {
     const j = e.target.closest('[data-qjump]'); if (j) player.jumpTo(+j.dataset.qjump);
     const r = e.target.closest('[data-qrm]'); if (r) player.removeFromQueue(+r.dataset.qrm);
     if (e.target.closest('[data-qclear]')) player.clearUserQueue();
+    if (e.target.closest('[data-qsave]')) saveQueueAsPlaylist();
   };
   // Drag to reorder — pointer events, so it works with mouse AND touch
   el.onpointerdown = e => {
@@ -6279,35 +9962,46 @@ function renderQueue(el, force = false) {
     const from = +rowEl.dataset.qi;
     const startOrder = [...list.children].map(r => +r.dataset.qi);
     rowEl.classList.add('dragging'); qDragging = true;
-    g.setPointerCapture(e.pointerId);
     const scroller = el.closest('.np-q-body, .qp-body, #main, .np-scroll') || el;
+    const winScroll = document.body.classList.contains('np-open') && !el.closest('.np-q-body'); // (the full-screen player scrolls the page itself)
     let raf = null, lastY = e.clientY;
+    // only the neighbours are measured, so long queues stay smooth
+    const place = () => {
+      let prev = rowEl.previousElementSibling, next = rowEl.nextElementSibling;
+      while (prev && lastY < prev.getBoundingClientRect().top + prev.offsetHeight / 2) { list.insertBefore(rowEl, prev); prev = rowEl.previousElementSibling; }
+      while (next && lastY > next.getBoundingClientRect().top + next.offsetHeight / 2) { list.insertBefore(rowEl, next.nextElementSibling); next = rowEl.nextElementSibling; }
+    };
     const autoscroll = () => {
-      const r = scroller.getBoundingClientRect();
-      if (lastY < r.top + 50) scroller.scrollTop -= 10; else if (lastY > r.bottom - 50) scroller.scrollTop += 10;
+      const r = winScroll ? { top: 0, bottom: innerHeight } : scroller.getBoundingClientRect();
+      const step = lastY < r.top + 50 ? -10 : lastY > r.bottom - 50 ? 10 : 0;
+      if (step) { if (winScroll) window.scrollBy(0, step); else scroller.scrollTop += step; }
+      place();
       raf = requestAnimationFrame(autoscroll);
     };
     raf = requestAnimationFrame(autoscroll);
-    const move = ev => {
-      lastY = ev.clientY;
-      const sibs = [...list.children].filter(r => r !== rowEl);
-      const before = sibs.find(r => { const b = r.getBoundingClientRect(); return ev.clientY < b.top + b.height / 2; });
-      if (before) { if (rowEl.nextSibling !== before) list.insertBefore(rowEl, before); }
-      else if (list.lastElementChild !== rowEl) list.appendChild(rowEl);
-    };
-    const up = () => {
+    // (listened for on the window: moving the row in the list drops the grip's pointer capture, which
+    // used to stop a drag after the first step)
+    const move = ev => { if (ev.pointerId === e.pointerId) { lastY = ev.clientY; if (ev.cancelable) ev.preventDefault(); } };
+    const up = ev => {
+      if (ev && ev.pointerId !== e.pointerId) return;
       cancelAnimationFrame(raf);
-      g.removeEventListener('pointermove', move); g.removeEventListener('pointerup', up); g.removeEventListener('pointercancel', up);
+      removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
       rowEl.classList.remove('dragging'); qDragging = false;
       const newPos = [...list.children].indexOf(rowEl);
       const to = startOrder[newPos];
       if (to !== from) { el._dragged = true; player.moveInQueue(from, to); } else emit('player', P);
     };
-    g.addEventListener('pointermove', move); g.addEventListener('pointerup', up); g.addEventListener('pointercancel', up);
+    addEventListener('pointermove', move, { passive: false }); addEventListener('pointerup', up); addEventListener('pointercancel', up);
   };
 }
 
-boot().catch(e => { console.error(e); const f = document.getElementById('boot-fail'); if (f) { f.hidden = false; f.style.display = 'grid'; f.querySelector('code').textContent = e.message; } });
+boot().then(() => { const f = document.getElementById('boot-fail'); if (f) f.hidden = true; }).catch(e => {
+  console.error(e); // details stay in the console; people just see a friendly "sorry" with Try again / Help
+  const f = document.getElementById('boot-fail'); if (!f) return;
+  f.hidden = false;
+  const st = f.querySelector('.bf-status');
+  if (st) st.textContent = /storage|indexeddb|private|blocked|quota/i.test(e?.message || '') ? 'This browser is blocking the storage BAZINGA! needs — Private mode or a full device can cause this.' : '';
+});
 
 return { APP_VERSION };
 })();

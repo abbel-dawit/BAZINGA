@@ -57,9 +57,84 @@ const I = {
   spotify: '<circle cx="12" cy="12" r="10"/><path d="M7 9.5c3.5-1 7-.7 10 1M7.5 12.8c3-.8 5.6-.5 8 .9M8 16c2.3-.5 4.3-.3 6 .7"/>',
   grip: '<circle cx="9" cy="7" r="1.2" fill="currentColor"/><circle cx="15" cy="7" r="1.2" fill="currentColor"/><circle cx="9" cy="12" r="1.2" fill="currentColor"/><circle cx="15" cy="12" r="1.2" fill="currentColor"/><circle cx="9" cy="17" r="1.2" fill="currentColor"/><circle cx="15" cy="17" r="1.2" fill="currentColor"/>',
   expand: '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>',
-  shrink: '<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>'
+  shrink: '<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>',
+  lock: '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.6" r="1.3" fill="currentColor"/>',
+  unlock: '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.2"/><path d="M8 10.5V7.5a4 4 0 0 1 7.6-1.7"/><circle cx="12" cy="15.6" r="1.3" fill="currentColor"/>',
+  qr: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM18 14h3M14 18v3"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  timer: '<circle cx="12" cy="13.5" r="7.5"/><path d="M12 9.5v4l2.6 1.6M9.5 2.5h5M12 2.5V6M18.8 6.7l1.5-1.5"/>',
+  moon: '<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>',
+  thumbUp: '<path d="M7 10v11H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"/><path d="M7 10l4-7a2.5 2.5 0 0 1 3 2.6L13.4 9H19a2 2 0 0 1 2 2.3l-1.3 8A2 2 0 0 1 17.7 21H7"/>',
+  thumbDown: '<path d="M17 14V3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1z"/><path d="M17 14l-4 7a2.5 2.5 0 0 1-3-2.6l.6-3.4H5a2 2 0 0 1-2-2.3l1.3-8A2 2 0 0 1 6.3 3H17"/>',
+  wave: '<path d="M3 10v4M7 7v10M11 4v16M15 8v8M19 6v12M23 11v2" stroke-width="2.2"/>',
+  help: '<circle cx="12" cy="12" r="9.5"/><path d="M9.3 9.2a2.8 2.8 0 0 1 5.4 1c0 1.9-2.7 2.5-2.7 4.2"/><circle cx="12" cy="17.6" r="1.1" fill="currentColor" stroke="none"/>',
+  speaker: '<rect x="5" y="2.5" width="14" height="19" rx="2.5"/><circle cx="12" cy="14.5" r="3.6"/><circle cx="12" cy="7" r="1.2" fill="currentColor" stroke="none"/>',
+  bluetooth: '<path d="M7 7l10 10-5 4.5V2.5L17 7 7 17"/>',
+  sad: '<circle cx="12" cy="12" r="10"/><path d="M8 16.5c1-1.4 2.4-2.1 4-2.1s3 .7 4 2.1"/><circle cx="8.8" cy="9.6" r="1.1" fill="currentColor"/><circle cx="15.2" cy="9.6" r="1.1" fill="currentColor"/>'
 };
 export const icon = (n, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${I[n] || ''}</svg>`;
+
+// ---------- Theme colour ----------
+// One accent colour drives the whole app: buttons, glows, the logo bolt, the app icon and the wordmark shadow.
+// The choice is mirrored to localStorage so index.html can paint the splash screen in it before the app loads.
+export const THEMES = [
+  ['volt', 'Volt', [255, 214, 10]],
+  ['mint', 'Mint', [16, 185, 129]], ['violet', 'Violet', [139, 61, 255]], ['indigo', 'Indigo', [99, 102, 241]],
+  ['ocean', 'Ocean', [47, 128, 255]], ['cyan', 'Cyan', [6, 182, 212]], ['gold', 'Gold', [245, 180, 0]],
+  ['sunset', 'Sunset', [255, 106, 43]], ['rose', 'Rose', [236, 72, 153]], ['crimson', 'Crimson', [239, 68, 68]]
+];
+let themeName = 'volt';
+try { const t = localStorage.getItem('bz_theme'); if (THEMES.some(x => x[0] === t)) themeName = t; } catch { }
+export const currentTheme = () => themeName;
+// Path of a logo/app icon in the current colour (the original yellow files are the "volt" set)
+export const logoSrc = (n = 'icon-192', name = themeName) => name === 'volt' ? `icons/${n}.png` : `icons/theme/${name}-${n}.png`;
+function hsl([r, g, b]) {
+  r /= 255; g /= 255; b /= 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
+  if (!d) return [0, 0, l];
+  const s = d / (1 - Math.abs(2 * l - 1));
+  const h = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [(h * 60 + 360) % 360, s, l];
+}
+function rgbOf([h, s, l]) {
+  const c = (1 - Math.abs(2 * l - 1)) * s, x = c * (1 - Math.abs((h / 60) % 2 - 1)), m = l - c / 2;
+  const [r, g, b] = h < 60 ? [c, x, 0] : h < 120 ? [x, c, 0] : h < 180 ? [0, c, x] : h < 240 ? [0, x, c] : h < 300 ? [x, 0, c] : [c, 0, x];
+  return [r, g, b].map(v => Math.round((v + m) * 255));
+}
+export function themeVars(name) {
+  const rgb = (THEMES.find(t => t[0] === name) || THEMES[0])[2];
+  const [h, s, l] = hsl(rgb);
+  const two = name === 'volt' ? [255, 149, 0] : rgbOf([(h - 18 + 360) % 360, Math.min(1, s * 1.05), l * 0.82]);
+  const hi = rgbOf([h, s, Math.min(0.85, l + 0.12)]);
+  const hex = c => '#' + c.map(v => v.toString(16).padStart(2, '0')).join('');
+  return { '--volt': hex(rgb), '--volt-rgb': rgb.join(' '), '--volt-2': hex(two), '--volt-2-rgb': two.join(' '), '--volt-hi': hex(hi) };
+}
+export function applyTheme(name) {
+  if (!THEMES.some(t => t[0] === name)) name = 'volt';
+  themeName = name;
+  const vars = themeVars(name);
+  try { localStorage.setItem('bz_theme', name); localStorage.setItem('bz_theme_vars', JSON.stringify(vars)); } catch { }
+  const root = document.documentElement;
+  for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v);
+  root.style.setProperty('--logo-url', `url("${new URL(logoSrc('icon-192'), location.href).href}")`);
+  root.dataset.theme = name;
+  // Every logo already on the page
+  document.querySelectorAll('img').forEach(img => {
+    const m = (img.getAttribute('src') || '').match(/^icons\/(?:theme\/[a-z]+-)?(icon-192|icon-512|app-192|app-512)\.png/);
+    if (m) img.setAttribute('src', logoSrc(m[1]));
+  });
+  // Tab icon follows the colour right away
+  const set = (sel, href) => { const l = document.querySelector(sel); if (l) l.setAttribute('href', href); };
+  set('link[rel="icon"][sizes="32x32"]', logoSrc('favicon-32'));
+  set('link[rel="icon"][sizes="16x16"]', logoSrc('favicon-16'));
+  set('link[rel="apple-touch-icon"]', logoSrc('apple-touch-icon')); // iPhone/iPad read this when you tap "Add to Home Screen"
+  // Home Screen / installed-app icon: the icon addresses never change (an installed app only re-checks
+  // the same addresses); the service worker answers them with this colour's icons instead.
+  // Telling the service worker = saving the colour where it can read it.
+  try { caches.open('bz-meta').then(c => c.put('theme', new Response(name))).catch(() => { }); } catch { }
+  try { navigator.serviceWorker?.controller?.postMessage({ theme: name }); } catch { }
+  emit('theme', name);
+}
 
 // Ask image servers for the size we actually show (a 42px row thumbnail doesn't need a 1000px image)
 export function sized(src, px) {
@@ -70,18 +145,65 @@ export function sized(src, px) {
     .replace(/\/(\d+)x\1-000000-80-0-0\.jpg$/, `/${Math.max(d, 250)}x${Math.max(d, 250)}-000000-80-0-0.jpg`) // Deezer
     .replace(/\/vi\/([\w-]{11})\/(hq|maxres|sd)default\.jpg$/, (m, id) => `/vi/${id}/${d <= 120 ? 'mqdefault' : 'hqdefault'}.jpg`); // YouTube
 }
+// Pictures this device has already loaded (remembered between visits): they're shown straight away,
+// no fade, no lazy loading — the browser / offline cache has them. Everything else shows the song's
+// letter on its own colour until the picture has arrived, then fades in.
+const seenImg = new Set();
+try { for (const u of JSON.parse(localStorage.getItem('bz_imgs') || '[]')) seenImg.add(u); } catch { }
+let saveImgT = null;
+window.__bzImg = img => {
+  img.parentNode?.classList.add('ld');
+  const u = img.getAttribute('src'); if (!u || seenImg.has(u)) return;
+  seenImg.add(u);
+  if (seenImg.size > 5000) seenImg.delete(seenImg.values().next().value); // (bounded, for long sessions)
+  // saved in a quiet moment, not while pictures are pouring in as you scroll
+  clearTimeout(saveImgT); saveImgT = setTimeout(() => (window.requestIdleCallback || setTimeout)(() => { try { localStorage.setItem('bz_imgs', JSON.stringify([...seenImg].slice(-4000))); } catch { } }), 5000);
+};
 export function cover(src, label, cls = '') {
   const px = /\bsm\b|qt-art|pb-art/.test(cls) ? 64 : /np-art|hero/.test(cls) ? 600 : 200;
-  if (src) return `<div class="cover ${cls}"><img src="${esc(sized(src, px))}" alt="" loading="lazy" decoding="async" onerror="this.parentNode.classList.add('noimg');this.remove()"><span>${esc((label || '?')[0])}</span></div>`;
-  return `<div class="cover noimg ${cls}" style="--c:${hashColor(label)}"><span>${esc((label || '?')[0].toUpperCase())}</span></div>`;
+  const eager = /hero|np-art|pb-art/.test(cls);
+  const letter = esc((label || '?')[0].toUpperCase());
+  if (src) {
+    const u = sized(src, px), known = seenImg.has(u);
+    return `<div class="cover ${cls} ${known ? 'ld known' : ''}" style="--c:${hashColor(label)}"><img src="${esc(u)}" alt="" ${eager || known ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" onload="__bzImg(this)" onerror="this.parentNode.classList.add('noimg');this.remove()"><span data-l="${letter}">${letter}</span></div>`;
+  }
+  return `<div class="cover noimg ${cls}" style="--c:${hashColor(label)}"><span data-l="${letter}">${letter}</span></div>`;
 }
+
+// Letter placeholders (no picture yet) sit exactly in the middle of their square / circle. Fonts put the
+// capital letters a little high or low inside their line, so the real font is measured once it has
+// loaded and the letters are nudged by that amount (whatever font the device ends up using).
+function centerLetters() {
+  try {
+    const fam = getComputedStyle(document.documentElement).getPropertyValue('--display').trim() || 'sans-serif';
+    const c = document.createElement('canvas').getContext('2d');
+    c.font = `800 100px ${fam}`;
+    const m = c.measureText('H');
+    const A = m.fontBoundingBoxAscent, D = m.fontBoundingBoxDescent, cap = m.actualBoundingBoxAscent;
+    if (!(A > 0) || !(cap > 0)) return;
+    // with line-height 1 the capital's middle sits (A - D - cap) / 2 below the box's middle
+    const dy = Math.max(-0.2, Math.min(0.2, -(A - D - cap) / 2 / 100));
+    document.documentElement.style.setProperty('--letter-dy', dy.toFixed(3) + 'em');
+    // …and sideways: each letter's ink is a little left or right of the middle of its own width
+    let css = '';
+    for (const ch of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') {
+      const g = c.measureText(ch), dx = (g.width / 2 - (g.actualBoundingBoxRight - g.actualBoundingBoxLeft) / 2) / 100;
+      if (Math.abs(dx) > 0.004) css += `.cover>span[data-l="${ch}"]{--letter-dx:${Math.max(-0.15, Math.min(0.15, dx)).toFixed(3)}em}`;
+    }
+    let st = document.getElementById('bz-letters');
+    if (!st) { st = document.createElement('style'); st.id = 'bz-letters'; document.head.appendChild(st); }
+    st.textContent = css;
+  } catch { }
+}
+centerLetters();
+try { document.fonts?.ready.then(centerLetters); document.fonts?.addEventListener?.('loadingdone', centerLetters); } catch { }
 
 // One song row. `ctx` = {list, index, playlistId}
 export function trackRow(t, i, ctx = {}, playingId) {
   const isNow = false; // highlighting is done by markNow() so only ONE row lights up
   const main = t.artist || '';
   const artists = `<a href="#/artist/${encodeURIComponent(main)}" class="lnk">${esc(main)}</a>`;
-  return `<div class="row ${isNow ? 'now' : ''} ${t.isVideo ? 'is-video' : ''}" data-act="play-row" data-list="${ctx.list}" data-i="${i}" data-id="${esc(t.id)}" role="button" tabindex="0">
+  return `<div class="row ${isNow ? 'now' : ''} ${t.isVideo ? 'is-video' : ''}" data-act="play-row" data-list="${ctx.list}" data-i="${i}" data-id="${esc(t.id)}" role="button" tabindex="0">${ctx.grip ? `<span class="grip row-grip" title="Drag to reorder" aria-hidden="true">${icon('grip')}</span>` : ''}
     <div class="row-num">${isNow ? '<span class="eq"><i></i><i></i><i></i></span>' : (ctx.numbered ? (t.trackNumber || i + 1) : '')}${cover(t.artwork, t.title, t.isVideo ? 'sm wide' : 'sm')}</div>
     <div class="row-main">
       <div class="row-title"><span class="tt">${esc(displayTitle(t))}</span>${t.explicit ? '<span class="e">E</span>' : ''}${t.localFileId ? `<span class="off" title="Available offline">${icon('offline')}</span>` : ''}</div>
@@ -95,40 +217,141 @@ export function trackRow(t, i, ctx = {}, playingId) {
   </div>`;
 }
 
-export function card({ href, img, title, sub, round = false, act = '', id = '' }) {
+export function card({ href, img, title, sub, round = false, act = '', id = '', extra = '' }) {
   return `<a class="card" href="${href}">
-    <div class="card-art ${round ? 'round' : ''}">${cover(img, title)}${act ? `<button class="fab-play" data-act="${act}" data-id="${esc(id)}" aria-label="Play">${icon('play')}</button>` : ''}</div>
+    <div class="card-art ${round ? 'round' : ''}">${cover(img, title)}${extra}${act ? `<button class="fab-play" data-act="${act}" data-id="${esc(id)}" aria-label="Play">${icon('play')}</button>` : ''}</div>
     <div class="card-t">${esc(title)}</div><div class="card-s">${esc(sub || '')}</div></a>`;
 }
 
 // ---------- Toasts ----------
+// New notifications land on top of the older ones in a neat pile instead of a growing list (un-liking
+// ten songs no longer covers the page): the newest is in front, the two before it peek out behind it,
+// older ones wait out of sight. Rest the pointer on the pile (or tap it) to spread it out and reach an
+// older "Undo"; swipe any notification left or right to send it away. Timers pause while you're on it.
+const TOAST_MAX = 6;
+let toastRoot = null, spread = false, spreadT = 0, paused = false;
+const liveToasts = () => toastRoot ? [...toastRoot.children].filter(el => !el.classList.contains('out') && !el.classList.contains('gone')) : [];
+function layoutToasts() {
+  const root = toastRoot; if (!root) return;
+  let live = liveToasts();
+  // too many at once: the oldest ordinary ones go straight away (progress bars stay)
+  while (live.length > TOAST_MAX) { const old = live.find(el => !el.classList.contains('prog')); if (!old) break; dismissToast(old, 0, true); live = liveToasts(); }
+  if (live.length < 2 && spread) spread = false;
+  // measure every toast at its own size first, then pile (or spread) them
+  for (const el of live) { el.style.removeProperty('--h'); el.style.removeProperty('--w'); }
+  const hs = live.map(el => el.offsetHeight), ws = live.map(el => el.offsetWidth);
+  const n = live.length, front = n - 1;
+  let y = 0;
+  for (let k = front; k >= 0; k--) {
+    const el = live[k], i = front - k; // 0 = newest
+    el.style.zIndex = String(60 - i);
+    el.classList.toggle('behind', i > 0 && !spread);
+    el.classList.toggle('hid', i > 2 && !spread);
+    if (spread) { el.style.setProperty('--y', -y + 'px'); el.style.setProperty('--s', '1'); y += hs[k] + 8; }
+    else {
+      el.style.setProperty('--y', (-i * 9) + 'px'); el.style.setProperty('--s', String(1 - Math.min(i, 3) * 0.05));
+      if (i > 0) { el.style.setProperty('--h', hs[front] + 'px'); el.style.setProperty('--w', Math.max(ws[front], 120) + 'px'); }
+    }
+  }
+  root.classList.toggle('spread', spread);
+  root.style.setProperty('--pile', (spread ? y : (hs[front] || 0) + Math.min(n - 1, 2) * 9) + 'px');
+}
+function setSpread(on) {
+  clearTimeout(spreadT);
+  on = !!on && liveToasts().length > 1;
+  if (on === spread) return;
+  spread = on; layoutToasts(); on ? pauseToasts() : resumeToasts();
+}
+function armToast(el, ms) { el._left = ms; if (!paused) { el._t0 = Date.now(); el._timer = setTimeout(() => dismissToast(el), ms); } }
+function pauseToasts() {
+  if (paused) return; paused = true;
+  for (const el of liveToasts()) if (el._timer) { clearTimeout(el._timer); el._timer = 0; el._left = Math.max(1200, el._left - (Date.now() - el._t0)); }
+}
+function resumeToasts() {
+  if (!paused || spread) return; paused = false;
+  liveToasts().forEach((el, i, all) => { if (el._left) { el._t0 = Date.now(); el._timer = setTimeout(() => dismissToast(el), el._left + (all.length - 1 - i) * 250); } });
+}
+function dismissToast(el, dir = 0, instant = false) {
+  if (!el || el.classList.contains('out') || el.classList.contains('gone')) return;
+  clearTimeout(el._timer); el._timer = 0; el._left = 0;
+  if (dir) { el.classList.add('gone'); el.style.setProperty('--dx', (dir * Math.max(innerWidth, 500)) + 'px'); el.style.opacity = '0'; }
+  else el.classList.add('out');
+  setTimeout(() => { el.remove(); layoutToasts(); }, instant ? 0 : 300);
+  layoutToasts();
+}
+// Swipe left / right to dismiss (the pile itself scrolls nothing, so horizontal moves are ours)
+function swipeToast(el) {
+  let x0 = 0, y0 = 0, t0 = 0, dx = 0, drag = false, down = false, id = null;
+  el.addEventListener('pointerdown', e => {
+    if (e.button > 0 || e.target.closest('button')) return;
+    down = true; drag = false; dx = 0; x0 = e.clientX; y0 = e.clientY; t0 = Date.now(); id = e.pointerId;
+    pauseToasts();
+  });
+  el.addEventListener('pointermove', e => {
+    if (!down || e.pointerId !== id) return;
+    const mx = e.clientX - x0, my = e.clientY - y0;
+    if (!drag) { if (Math.abs(mx) > 6 && Math.abs(mx) > Math.abs(my)) { drag = true; el.classList.add('drag'); try { el.setPointerCapture(id); } catch { } } else if (Math.abs(my) > 10) { down = false; return; } else return; }
+    dx = mx;
+    el.style.setProperty('--dx', dx + 'px');
+    el.style.opacity = String(Math.max(0.15, 1 - Math.abs(dx) / 260));
+  });
+  const up = e => {
+    if (!down || (e && e.pointerId !== id)) return;
+    down = false;
+    if (drag) {
+      el.classList.remove('drag');
+      const v = Math.abs(dx) / Math.max(1, Date.now() - t0);
+      if (Math.abs(dx) > 70 || (Math.abs(dx) > 24 && v > 0.55)) dismissToast(el, Math.sign(dx));
+      else { el.style.setProperty('--dx', '0px'); el.style.opacity = ''; }
+      setTimeout(() => { if (!el.matches(':hover')) resumeToasts(); }, 50);
+    } else if (e?.type === 'pointerup') { // a tap: spread the pile / gather it again
+      if (liveToasts().length > 1) setSpread(!spread); else resumeToasts();
+    } else resumeToasts();
+  };
+  el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
+  el.addEventListener('lostpointercapture', e => { if (down && drag) up(e); });
+}
+function wireToastRoot() {
+  if (toastRoot) return toastRoot;
+  toastRoot = $('#toasts'); if (!toastRoot) return null;
+  // progress bars (and anything else) added straight into the pile get placed too
+  new MutationObserver(() => layoutToasts()).observe(toastRoot, { childList: true });
+  // computers: rest the pointer on the pile to spread it out
+  toastRoot.addEventListener('pointerover', e => { if (e.pointerType === 'mouse') { clearTimeout(spreadT); pauseToasts(); if (!spread) spreadT = setTimeout(() => setSpread(true), 120); } });
+  toastRoot.addEventListener('pointerout', e => { if (e.pointerType === 'mouse' && !toastRoot.contains(e.relatedTarget)) { clearTimeout(spreadT); spreadT = setTimeout(() => { setSpread(false); resumeToasts(); }, 280); } });
+  // a tap anywhere else gathers a spread pile again
+  document.addEventListener('pointerdown', e => { if (spread && !toastRoot.contains(e.target)) setSpread(false); }, true);
+  addEventListener('resize', () => layoutToasts(), { passive: true });
+  return toastRoot;
+}
 on('toast', ({ msg, kind, action, ms }) => {
-  const root = $('#toasts'); if (!root) return;
+  const root = wireToastRoot(); if (!root) return;
   const el = document.createElement('div');
   el.className = 'toast ' + kind + (action ? ' has-act' : '');
-  const txt = document.createElement('span'); txt.textContent = msg; el.appendChild(txt);
+  el.setAttribute('role', 'status');
+  const txt = document.createElement('span'); txt.className = 'toast-msg'; txt.textContent = msg; el.appendChild(txt);
   const life = ms || (action ? 6500 : 3200);
-  let t1, t2;
-  const bye = () => { el.classList.add('out'); setTimeout(() => el.remove(), 350); };
   if (action) {
     const b = document.createElement('button');
     b.className = 'toast-act'; b.type = 'button'; b.textContent = action.label || 'Undo';
-    b.onclick = () => { clearTimeout(t1); clearTimeout(t2); bye(); try { action.fn(); } catch (e) { console.warn(e); } };
+    b.onclick = () => { dismissToast(el); try { action.fn(); } catch (e) { console.warn(e); } };
     el.appendChild(b);
   }
+  swipeToast(el);
   root.appendChild(el);
-  t1 = setTimeout(bye, life);
+  layoutToasts();
+  armToast(el, life);
 });
 // A toast with an "Undo" (or other) button
 export const toastUndo = (msg, fn, label = 'Undo') => emit('toast', { msg, kind: 'info', action: { label, fn } });
 
 // ---------- Modal ----------
-export function modal(html, { wide = false, onMount, locked = false, ownForms = false } = {}) {
+export function modal(html, { wide = false, onMount, locked = false, ownForms = false, focus = true, cls = '' } = {}) {
   return new Promise(resolve => {
     const root = $('#modal-root');
     const wrap = document.createElement('div');
     wrap.className = 'modal-wrap';
-    wrap.innerHTML = `<div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true">${locked ? '' : `<button class="ib modal-x" data-close aria-label="Close">${icon('close')}</button>`}${html}</div>`;
+    wrap.innerHTML = `<div class="modal ${wide ? 'wide' : ''} ${cls}" role="dialog" aria-modal="true">${locked ? '' : `<button class="ib modal-x" data-close aria-label="Close">${icon('close')}</button>`}${html}</div>`;
     root.appendChild(wrap);
     const close = v => { wrap.classList.add('out'); setTimeout(() => wrap.remove(), 180); document.removeEventListener('keydown', key); resolve(v); };
     const key = e => { if (e.key === 'Escape' && !locked) close(null); };
@@ -145,12 +368,16 @@ export function modal(html, { wide = false, onMount, locked = false, ownForms = 
       close(o);
     });
     onMount?.(wrap.querySelector('.modal'), close);
-    setTimeout(() => wrap.querySelector('input:not([type=file]),button.primary')?.focus(), 50);
+    if (focus) setTimeout(() => wrap.querySelector('input:not([type=file]),button.primary')?.focus(), 50);
   });
 }
+// A name box (New playlist, Rename…): big text, big buttons, easy to hit on a phone
 export async function promptText(title, value = '', label = 'Name', okText = 'Save') {
-  const r = await modal(`<h3>${esc(title)}</h3><form><label class="fld"><span>${esc(label)}</span><input name="v" value="${esc(value)}" required maxlength="100"></label>
-    <div class="modal-actions"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn primary">${esc(okText)}</button></div></form>`);
+  const r = await modal(`<h3>${esc(title)}</h3><form><label class="fld big-fld"><span>${esc(label)}</span><input name="v" value="${esc(value)}" required maxlength="100" autocomplete="off" enterkeyhint="done"></label>
+    <div class="modal-actions big-acts"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn primary">${esc(okText)}</button></div></form>`, {
+    cls: 'prompt-modal',
+    onMount: m => { const i = m.querySelector('input'); setTimeout(() => { try { i.focus(); i.select(); } catch { } }, 60); }
+  });
   return r ? r.v.trim() : null;
 }
 export async function confirmBox(title, body, okText = 'Confirm', danger = false) {
@@ -171,7 +398,7 @@ export function menu(anchor, items) {
   const back = document.createElement('div'); back.className = 'menu-back';
   root.append(back, m);
   const mobile = innerWidth < 700;
-  if (mobile) m.classList.add('sheet');
+  if (mobile) { m.classList.add('sheet'); m.insertAdjacentHTML('afterbegin', '<div class="sheet-grab" aria-hidden="true"></div>'); }
   else {
     const r = anchor.getBoundingClientRect();
     const mw = 260, mh = Math.min(m.scrollHeight, innerHeight - 20);
@@ -181,11 +408,43 @@ export function menu(anchor, items) {
   return new Promise(resolve => {
     m.addEventListener('click', e => { const b = e.target.closest('button[data-k]'); if (b) { closeMenu(); resolve(b.dataset.k); } });
     back.addEventListener('click', () => { closeMenu(); resolve(null); });
+    // Phones: pull the sheet down to close it (from the handle, or anywhere once its list is scrolled to the top)
+    if (mobile) {
+      let y0 = null, dy = 0, t0 = 0, on = false;
+      const close = () => { m.style.transition = 'transform .18s ease-in'; m.style.transform = 'translateY(110%)'; back.style.opacity = '0'; setTimeout(() => { closeMenu(); resolve(null); }, 170); };
+      m.addEventListener('touchstart', e => { if (e.touches.length !== 1) return; y0 = e.touches[0].clientY; dy = 0; t0 = Date.now(); on = false; m.style.transition = 'none'; }, { passive: true });
+      m.addEventListener('touchmove', e => {
+        if (y0 === null) return;
+        dy = e.touches[0].clientY - y0;
+        if (!on) { if (dy > 6 && (m.scrollTop <= 0 || e.target.closest('.sheet-grab'))) on = true; else if (dy < -6) { y0 = null; return; } else return; }
+        if (e.cancelable) e.preventDefault();
+        m.style.transform = `translateY(${Math.max(0, dy)}px)`;
+        back.style.opacity = String(Math.max(0.2, 1 - dy / 400));
+      }, { passive: false });
+      m.addEventListener('touchend', () => {
+        if (y0 === null) return; y0 = null;
+        if (!on) return;
+        const v = dy / Math.max(1, Date.now() - t0);
+        if (dy > 90 || (dy > 30 && v > 0.5)) close();
+        else { m.style.transition = 'transform .2s cubic-bezier(.2,.8,.2,1)'; m.style.transform = ''; back.style.opacity = ''; }
+      }, { passive: true });
+    }
   });
 }
 export function closeMenu() { const r = $('#menu-root'); if (r) r.innerHTML = ''; }
 
 // ---------- Filters (genre + release date + sort + text) ----------
+// Popularity score per song (app.js plugs in YouTube views & likes); -1 = not known yet
+let popOf = () => -1;
+export const setPopularity = fn => { popOf = fn; };
+const yrOf = t => t.year || yearOf(t.releaseDate);
+// Year range: "From" and "To" (either can be left on Any); older saved multi-year picks become a range
+export function yearRange(f) {
+  let a = +f.from || 0, b = +f.to || 0;
+  if (!a && !b && f.years?.length) { a = Math.min(...f.years); b = Math.max(...f.years); }
+  if (a && b && a > b) [a, b] = [b, a];
+  return [a, b];
+}
 export function applyFilters(list, f) {
   let out = list;
   if (f.q) {
@@ -194,7 +453,8 @@ export function applyFilters(list, f) {
   }
   if (f.genres?.length) out = out.filter(t => f.genres.includes(genreOf(t)));
   const y = t => t.year || yearOf(t.releaseDate);
-  if (f.years?.length) out = out.filter(t => f.years.includes(y(t)));
+  const [ya, yb] = yearRange(f);
+  if (ya || yb) out = out.filter(t => { const v = yrOf(t); return v && (!ya || v >= ya) && (!yb || v <= yb); });
   if (f.liked) out = out.filter(t => t.liked);
   if (f.offline) out = out.filter(t => t.localFileId);
   const by = {
@@ -204,8 +464,13 @@ export function applyFilters(list, f) {
     artist: (a, b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title),
     newest: (a, b) => (b.releaseDate || String(y(b) || '')).localeCompare(a.releaseDate || String(y(a) || '')),
     oldest: (a, b) => (y(a) || 9999) - (y(b) || 9999) || (a.releaseDate || '').localeCompare(b.releaseDate || ''),
-    album: (a, b) => (a.album || '').localeCompare(b.album || '') || (a.trackNumber || 0) - (b.trackNumber || 0)
+    album: (a, b) => (a.album || '').localeCompare(b.album || '') || (a.trackNumber || 0) - (b.trackNumber || 0),
+    popular: null
   }[f.sort];
+  if (f.sort === 'popular') { // most → least; songs without numbers yet keep their order at the bottom
+    const sc = new Map(out.map(t => [t.id, popOf(t.id)]));
+    return [...out].sort((a, b) => sc.get(b.id) - sc.get(a.id));
+  }
   if (by) out = [...out].sort(by);
   return out;
 }
@@ -220,37 +485,45 @@ export function filterBar(f, tracks, { showSort = true, keepOrder = false, liked
   const ym = new Map();
   for (const t of tracks) { const y = t.year || yearOf(t.releaseDate); if (y) ym.set(y, (ym.get(y) || 0) + 1); }
   const years = [...ym.entries()].sort((a, b) => b[0] - a[0]);
-  const active = (f.genres?.length || 0) + (f.years?.length || 0) + (f.liked ? 1 : 0) + (f.offline ? 1 : 0);
+  const [ya, yb] = yearRange(f);
+  const active = (f.genres?.length || 0) + (ya || yb ? 1 : 0) + (f.liked ? 1 : 0) + (f.offline ? 1 : 0);
+  const yAsc = years.map(([y]) => y).sort((a, b) => a - b);
+  // Sort options open as an on-screen panel, just like Filters (no system picker)
+  const sortOpts = [...(keepOrder ? [['', 'Custom order']] : []), ...(likedSort ? [['liked', 'Recently liked']] : []),
+    ['added', 'Recently added'], ['title', 'Title'], ['artist', 'Artist'], ['album', 'Album'], ['popular', 'Most popular'], ['newest', 'Year: newest'], ['oldest', 'Year: oldest']];
+  const curSort = sortOpts.find(([v]) => v === (f.sort || '')) || sortOpts.find(([v]) => v === 'added');
   return `<div class="filters">
     <div class="filter-top">
-      <div class="fsearch"><label class="searchbox sm">${icon('search')}<input data-f="q" placeholder="Filter songs" value="${esc(f.q || '')}" enterkeyhint="search" aria-label="Filter songs"></label>
+      <div class="fsearch"><label class="searchbox sm">${icon('search')}<input data-f="q" placeholder="Filter songs" value="${esc(f.q || '')}" enterkeyhint="search" aria-label="Filter songs"><button type="button" class="sb-x" data-act="sb-x" aria-label="Clear" title="Clear" tabindex="-1">${icon('close')}</button></label>
         <button class="round-search" data-act="filter-go" aria-label="Search these songs" title="Search">${icon('search')}</button></div>
       <div class="fctl"><button class="chip ${f.open ? 'on' : ''}" data-act="toggle-filters">${icon('filter')}Filters${active ? ` <b>${active}</b>` : ''}</button>
-      ${showSort ? `<select data-f="sort" class="select" aria-label="Sort">
-        ${keepOrder ? `<option value="" ${!f.sort ? 'selected' : ''}>Custom order</option>` : ''}
-        ${likedSort ? `<option value="liked" ${f.sort === 'liked' ? 'selected' : ''}>Recently liked</option>` : ''}
-        ${[['added', 'Recently added'], ['title', 'Title'], ['artist', 'Artist'], ['album', 'Album'], ['newest', 'Year: newest'], ['oldest', 'Year: oldest']]
-          .map(([v, l]) => `<option value="${v}" ${f.sort === v ? 'selected' : ''}>${l}</option>`).join('')}
-      </select>` : ''}</div>
+      ${showSort ? `<button class="chip sort-chip ${f.sortOpen ? 'on' : ''}" data-act="toggle-sort" aria-expanded="${!!f.sortOpen}" aria-label="Sort: ${esc(curSort[1])}"><span class="sort-lbl">${esc(curSort[1])}</span>${icon('down')}</button>` : ''}</div>
     </div>
-    ${f.open ? `<div class="filter-panel">
+    ${showSort && f.sortOpen ? `<div class="filter-panel sort-panel"><div class="fp-sec"><div class="fp-h">Sort by</div><div class="chips">
+      ${sortOpts.map(([v, l]) => `<button class="chip ${curSort[0] === v ? 'on' : ''}" data-act="f-sort" data-v="${v}" aria-pressed="${curSort[0] === v}">${curSort[0] === v ? icon('check') : ''}${esc(l)}</button>`).join('')}
+    </div></div></div>` : ''}
+    ${f.open ? `<div class="filter-panel has-clear">
+      <button class="fp-clear" data-act="f-clear" ${active || f.q ? '' : 'disabled'} aria-label="Clear all filters">${icon('close')}Clear all</button>
       <div class="fp-sec"><div class="fp-h">Top genres</div><div class="chips">
         ${genres.length ? genres.map(([g, n]) => `<button class="chip ${f.genres?.includes(g) ? 'on' : ''}" data-act="f-genre" data-g="${esc(g)}">${esc(g)} <small>${n}</small></button>`).join('') : '<span class="muted">Genres appear as songs get matched.</span>'}
       </div></div>
-      ${years.length ? `<div class="fp-sec"><div class="fp-h">Year <span class="fp-note">pick one or more</span></div>
-        <div class="chips years-chips">${years.map(([y, n]) => `<button class="chip ${f.years?.includes(y) ? 'on' : ''}" data-act="f-year" data-y="${y}" aria-pressed="${!!f.years?.includes(y)}">${y} <small>${n}</small></button>`).join('')}</div>
+      ${years.length ? `<div class="fp-sec"><div class="fp-h">Year</div>
+        <div class="year-range">
+          <label class="yr"><span>From</span><select class="select" data-f="from" aria-label="From year"><option value="">Any</option>${yAsc.map(y => `<option value="${y}" ${ya === y ? 'selected' : ''}>${y}</option>`).join('')}</select></label>
+          <span class="yr-dash" aria-hidden="true">–</span>
+          <label class="yr"><span>To</span><select class="select" data-f="to" aria-label="To year"><option value="">Any</option>${yAsc.map(y => `<option value="${y}" ${yb === y ? 'selected' : ''} ${ya && y < ya ? 'disabled' : ''}>${y}</option>`).join('')}</select></label>
+        </div>
       </div>` : ''}
       <div class="fp-sec"><div class="chips">
         <button class="chip ${f.liked ? 'on' : ''}" data-act="f-flag" data-k="liked">${icon('heart')}Liked only</button>
         <button class="chip ${f.offline ? 'on' : ''}" data-act="f-flag" data-k="offline">${icon('offline')}Offline only</button>
-        ${active ? '<button class="chip ghost" data-act="f-clear">Clear all</button>' : ''}
       </div></div>
     </div>` : ''}
   </div>`;
 }
 
 export function empty(title, body, cta = '') {
-  return `<div class="empty"><img src="icons/icon-192.png" alt="" class="empty-bolt"><h3>${title}</h3><p class="muted">${body}</p>${cta}</div>`;
+  return `<div class="empty"><img src="${logoSrc()}" alt="" class="empty-bolt"><h3>${title}</h3><p class="muted">${body}</p>${cta}</div>`;
 }
 
 // Liked Songs cover: a proper, full-size heart
@@ -258,5 +531,5 @@ export const likedCover = (cls = '') => `<div class="cover liked-cover heart-cov
 
 // Big, centered, animated loader
 export function loader(text = '', cls = '') {
-  return `<div class="bz-loader ${cls}" role="status" aria-live="polite"><div class="bz-orb"><span></span><span></span><span></span><img src="icons/icon-192.png" alt=""></div>${text ? `<p>${esc(text)}</p>` : ''}</div>`;
+  return `<div class="bz-loader ${cls}" role="status" aria-live="polite"><div class="bz-orb"><span></span><span></span><span></span><img src="${logoSrc()}" alt=""></div>${text ? `<p>${esc(text)}</p>` : ''}</div>`;
 }
