@@ -17,7 +17,7 @@ You can also just double-click `index.html` to try it on your computer — your 
 
 The readable source is in `src/`. After changing it, run `python3 build.py` to regenerate `js/bazinga.js` (the single file the app loads).
 
-To ship an update, edit the files and bump `VERSION` in `sw.js` (currently `bazinga-v52-free`) so phones fetch the new version.
+To ship an update, edit the files and bump `VERSION` in `sw.js` (currently `bazinga-v53-free`) so phones fetch the new version.
 
 ## Features
 
@@ -35,8 +35,11 @@ To ship an update, edit the files and bump `VERSION` in `sw.js` (currently `bazi
 - **Backups (auto-updating, on device)**: rolling snapshots after every change (last 5), plus on Chrome/Edge desktop a linked backup **file** that rewrites itself automatically. On every browser: one-tap download and restore of a backup file.
 
 
-### No-monetization edition (v1.9.3-free)
-This copy has **no tips, donations or anything to buy**: the Support page, the ☕ button in the top bar, the sidebar and footer coffee links, the Settings support card, the "Do you love BAZINGA!?" coffee pop-up and the "Help BAZINGA! get to Phase 2" pop-up are all removed, along with the Buy Me a Coffee QR image and its mention in the privacy policy. Old `#/support` links just open Home. Everything else is the same as v1.9.3. The only pop-up left is the occasional "Add to Home Screen" tip.
+### No-monetization edition (v1.9.4-free)
+This copy has **no tips, donations or anything to buy**: the Support page, the ☕ button in the top bar, the sidebar and footer coffee links, the Settings support card, the "Do you love BAZINGA!?" coffee pop-up and the "Help BAZINGA! get to Phase 2" pop-up are all removed, along with the Buy Me a Coffee QR image and its mention in the privacy policy. Old `#/support` links just open Home. Everything else is the same as v1.9.4. The only pop-up left is the occasional "Add to Home Screen" tip.
+
+### New in v1.9.4
+- **iPhone / iPad: keeps going after you leave the app.** While music is on, BAZINGA! holds the phone's audio with a looping, silent sound. You can't hear it, and it never touches the YouTube video. This stops iOS freezing the app, so BAZINGA! can keep YouTube's own player going, answer the lock screen / Control Center buttons and move on to the next song. It starts with your tap on Play and stops when you pause, when a song fails or when an offline file plays. If on some iPhone starting it pauses the YouTube video (some iOS versions allow only one sound at a time), BAZINGA! notices, switches it off for good on that phone and uses the v1.9.3 lock-screen hand-over instead.
 
 ### New in v1.9.3
 - **iPhone / iPad: ▶ Play on the lock screen now reaches the song.** iOS freezes a Home Screen app's code once you leave it, so the lock screen's Play was being sent to BAZINGA! and went nowhere. While you're away, Play / Pause are now handed to iOS, which plays and pauses the YouTube video itself; back in the app, BAZINGA! takes them over again and catches up with what you did there.

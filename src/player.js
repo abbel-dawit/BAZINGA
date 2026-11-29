@@ -43,7 +43,9 @@ Object.defineProperty(P, 'want', { get: () => wantPlay, enumerable: false });
 // What every Play/Pause button should show: flips the moment you tap, no waiting for YouTube
 export const isOn = () => P.playing || (wantPlay && P.loading);
 
+let keepOn = false; // the silent keep-awake sound is on (see "Keeping BAZINGA! awake" below)
 const changed = () => {
+  if (keepOn && (!wantPlay || P.error)) keepAlive(false); // nothing to keep going any more (paused, stopped, failed)
   emit('player', P);
   if ('mediaSession' in navigator) try { navigator.mediaSession.playbackState = current() ? (P.playing || (wantPlay && P.loading) ? 'playing' : 'paused') : 'none'; } catch { }
 };
@@ -144,9 +146,10 @@ function makeYT(elId, onReady) {
             // You paused while the song was still starting: hold it paused when it gets going — once.
             // (A Play pressed on the YouTube video itself after that is yours, and is respected.)
             if (e.data === YT.PlayerState.PLAYING && !wantPlay && pausedDuring === loadToken) { pausedDuring = -1; startedFor = loadToken; try { ytPlayer.pauseVideo(); } catch { } P.loading = false; changed(); return; }
-            if (e.data === YT.PlayerState.PLAYING) { startedFor = loadToken; pausedDuring = -1; clearTimeout(verify); quietStart = false; P.playing = true; P.loading = false; P.needsTap = false; wantPlay = true; resumeTries = 0; noCaptions(); if (!tick) startTick(); changed(); }
+            if (e.data === YT.PlayerState.PLAYING) { ytPlayingAt = Date.now(); if (!document.hidden) keepAlive(true); startedFor = loadToken; pausedDuring = -1; clearTimeout(verify); quietStart = false; P.playing = true; P.loading = false; P.needsTap = false; wantPlay = true; resumeTries = 0; noCaptions(); if (!tick) startTick(); changed(); }
             else if (e.data === YT.PlayerState.PAUSED) {
               if (isRerouting()) return;
+              if (wantPlay && keepClash()) return;
               // Phones pause YouTube when you leave the browser or lock the screen. If you didn't
               // ask for that, start it again straight away.
               // (Only right after leaving / a new song starting — a pause you make later from the lock screen is respected.)
@@ -372,9 +375,10 @@ async function load(autoplay = true) {
   if (P.source !== 'yt') { try { ytPlayer?.pauseVideo?.(); } catch { } }
   P.error = ''; P.time = at; P.duration = (t?.durationMs || 0) / 1000; ytRetried = false;
   if (!t) { P.playing = false; P.source = null; wantPlay = false; changed(); return; }
-  if (autoplay) { wantPlay = true; audioMode('playback'); }
+  if (autoplay) { wantPlay = true; audioMode('playback'); keepAlive(true); }
   P.loading = true; changed();
   setMediaSession(t);
+  try { navigator.mediaSession.playbackState = 'playing'; } catch { }
   persist();
 
   // Offline file first (if user prefers it or we're offline)
@@ -385,7 +389,7 @@ async function load(autoplay = true) {
       old.pause(); old.removeAttribute('src'); try { old.load(); } catch { }
       if (objUrl) URL.revokeObjectURL(objUrl);
       objUrl = preLocal.url; preLocal = null;
-      P.source = 'local'; P.ytId = null;
+      P.source = 'local'; P.ytId = null; keepAlive(false);
       emit('video-visible', false);
       try { ytPlayer?.pauseVideo?.(); } catch { }
       audio.volume = outVol();
@@ -399,7 +403,7 @@ async function load(autoplay = true) {
     if (f?.blob) {
       if (objUrl) URL.revokeObjectURL(objUrl);
       objUrl = URL.createObjectURL(f.blob);
-      P.source = 'local'; P.ytId = null;
+      P.source = 'local'; P.ytId = null; keepAlive(false);
       emit('video-visible', false);
       try { ytPlayer?.pauseVideo?.(); } catch { }
       audio.src = objUrl; applySink(audio);
@@ -486,6 +490,7 @@ for (const el of [audio, audioNext]) {
 export function play() {
   if (!current()) return;
   wantPlay = true; pausedDuring = -1; audioMode('playback');
+  if (P.source === 'yt') keepAlive(true);
   if (P.source === 'local') { P.playing = true; changed(); audio.play().catch(() => { P.playing = false; changed(); }); }
   else if (P.source === 'yt' && ytPlayer) {
     P.playing = true; P.error = ''; changed();
@@ -499,7 +504,7 @@ export function play() {
 export function pause() {
   // (only a pause made while the song is still starting is held when YouTube gets going)
   wantPlay = false; pausedDuring = startedFor === loadToken ? -1 : loadToken; clearTimeout(verify); quietStart = false;
-  P.playing = false; P.loading = false; changed();
+  P.playing = false; P.loading = false; keepAlive(false); changed();
   if (P.source === 'local') audio.pause();
   else if (ytPlayer?.pauseVideo) try { ytPlayer.pauseVideo(); } catch { }
 }
@@ -657,12 +662,50 @@ const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform ==
 let iosOwns = false;
 function lockScreenToIOS(away) {
   if (!IOS || !('mediaSession' in navigator)) return;
-  const give = away && P.source === 'yt';
+  const give = away && P.source === 'yt' && !keepOn;
   if (give === iosOwns) return;
   iosOwns = give;
   const ms = navigator.mediaSession, h = (k, fn) => { try { ms.setActionHandler(k, fn); } catch { } };
   if (give) { h('play', null); h('pause', null); h('stop', null); }
   else { h('play', play); h('pause', pause); h('stop', pause); syncFromYT(); }
+}
+// ---------- Keeping BAZINGA! awake after you leave it (iPhone / iPad) ----------
+// iOS freezes a Home Screen app soon after you leave it — then nothing can answer the lock screen's buttons
+// or move on to the next song. While music is on, BAZINGA! holds the phone's audio with a looping, silent
+// sound (it plays nothing you can hear and never touches the YouTube video), which keeps the app awake so
+// it can keep YouTube's own player going. Started by your tap on Play (iOS needs a tap); stopped when you pause.
+// If on this phone starting it pauses the YouTube video (some iOS versions allow only one sound per app),
+// it switches itself off for good and the lock screen hand-over above is used instead.
+const KEEP_OFF = 'bz_keepalive_off';
+const keep = new Audio();
+keep.loop = true; keep.preload = 'auto'; keep.setAttribute('playsinline', ''); keep.setAttribute('aria-hidden', 'true');
+let keepAt = 0, keepURL = '', ytPlayingAt = 0;
+const keepAllowed = () => { try { return IOS && !localStorage.getItem(KEEP_OFF); } catch { return IOS; } };
+function silentWav() {
+  // 1 second of near-silence (±1 step of 16-bit noise: inaudible, but not "digital silence" that some phones skip)
+  const rate = 8000, n = rate, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, (i & 1) ? 1 : -1, true);
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+}
+function keepAlive(on) {
+  if (on) {
+    if (!keepAllowed() || P.source === 'local' || keepOn) return;
+    if (!keepURL) { keepURL = silentWav(); keep.src = keepURL; }
+    keepOn = true; keepAt = Date.now();
+    try { const pr = keep.play(); pr?.catch?.(() => { keepOn = false; }); } catch { keepOn = false; }
+  } else if (keepOn) { keepOn = false; try { keep.pause(); } catch { } }
+}
+// The YouTube video paused itself right as the silent sound started, with the app on screen: this phone
+// allows one sound at a time — stop the silent sound, never use it again here, and carry on with the song
+function keepClash() {
+  if (!keepOn || document.hidden || Date.now() - keepAt > 2500 || ytPlayingAt < keepAt - 3000) return false;
+  keepAlive(false);
+  try { localStorage.setItem(KEEP_OFF, '1'); } catch { }
+  setTimeout(() => { try { if (wantPlay) ytPlayer.playVideo(); } catch { } }, 120);
+  return true;
 }
 // Back from the lock screen: the YouTube video may have been played / paused there — match it
 function syncFromYT() {
@@ -688,7 +731,7 @@ function updatePositionState() {
 
 // Stop everything (used when deleting the account)
 export function stopAll() {
-  loadToken++; wantPlay = false; audio.pause(); audio.removeAttribute('src');
+  loadToken++; wantPlay = false; keepAlive(false); audio.pause(); audio.removeAttribute('src');
   try { ytPlayer?.stopVideo?.(); ytPre?.stopVideo?.(); } catch { }
   preYT = null; if (preLocal) { URL.revokeObjectURL(preLocal.url); preLocal = null; } audioNext.removeAttribute('src');
   P.queue = []; P.cursor = -1; P.playing = false; changed();
