@@ -552,7 +552,7 @@ function iosStartupImage() {
   try {
     document.querySelectorAll('link[rel="apple-touch-startup-image"]').forEach(l => l.remove());
     const css = getComputedStyle(document.documentElement);
-    const volt = css.getPropertyValue('--volt').trim() || '#ffd60a', volt2 = css.getPropertyValue('--volt-2').trim() || '#ff9500', rgb = css.getPropertyValue('--volt-rgb').trim() || '255 214 10';
+    const volt = css.getPropertyValue('--volt').trim() || '#52ff2e', volt2 = css.getPropertyValue('--volt-2').trim() || '#14aa3c', rgb = css.getPropertyValue('--volt-rgb').trim() || '82 255 46';
     const dpr = Math.min(3, devicePixelRatio || 2), sw = screen.width, sh = screen.height;
     const draw = (w, h) => {
       const c = document.createElement('canvas'); c.width = w * dpr; c.height = h * dpr;
@@ -3488,11 +3488,24 @@ function wireGlobal() {
   if (!navigator.onLine) document.body.classList.add('is-offline');
   // Re-place the video on any size change (window, phone rotation, browser bars)
   const schedulePlace = () => requestAnimationFrame(() => requestAnimationFrame(placeDock));
-  window.addEventListener('resize', schedulePlace);
-  // Turning the phone: the browser reports the new size before the new layout has settled, so place it again a few times
-  const afterTurn = () => { schedulePlace(); [120, 300, 600, 1000].forEach(ms => setTimeout(placeDock, ms)); };
-  window.addEventListener('orientationchange', afterTurn);
-  screen.orientation?.addEventListener?.('change', afterTurn);
+  // Turning the phone: the browser reports the new size before the new layout has settled (Brave can take well
+  // over a second, and may not send 'orientationchange' at all), so keep re-placing the video every frame
+  // until things have been still for a while.
+  let settleUntil = 0, settleRaf = 0;
+  const afterTurn = (ms = 1800) => {
+    settleUntil = Math.max(settleUntil, performance.now() + ms);
+    if (!settleRaf) { const tick = () => { placeDock(); settleRaf = performance.now() < settleUntil ? requestAnimationFrame(tick) : 0; }; settleRaf = requestAnimationFrame(tick); }
+    [300, 1000, 2000, 3000].forEach(d => setTimeout(placeDock, d)); // in case frames are paused (tab in the background)
+  };
+  let lastW = innerWidth, lastH = innerHeight;
+  window.addEventListener('resize', () => {
+    const turned = (innerWidth > innerHeight) !== (lastW > lastH) || Math.abs(innerWidth - lastW) > 80;
+    lastW = innerWidth; lastH = innerHeight;
+    if (turned) afterTurn(); else schedulePlace();
+  });
+  window.addEventListener('orientationchange', () => afterTurn());
+  screen.orientation?.addEventListener?.('change', () => afterTurn());
+  try { matchMedia('(orientation: portrait)').addEventListener('change', () => afterTurn()); } catch { }
   if ('ResizeObserver' in window) { const slotRO = new ResizeObserver(schedulePlace); let slotNow = null; new MutationObserver(() => { const sl = $('#np-slot'); if (sl && sl !== slotNow) { if (slotNow) slotRO.unobserve(slotNow); slotNow = sl; slotRO.observe(sl); } }).observe($('#np'), { childList: true, subtree: true }); }
   window.visualViewport?.addEventListener('resize', schedulePlace);
   if ('ResizeObserver' in window) new ResizeObserver(schedulePlace).observe($('#np'));
@@ -4019,21 +4032,69 @@ function setLyrics(on) {
   if (on && t) { showLyrics(t); setTimeout(() => npScrollTo($('#np .np-lyrics')), 80); }
   else { const el = $('.np-lyrics'); if (el) { el.innerHTML = ''; el.dataset.tid = ''; } }
 }
+// Title as Genius writes it: no "(feat. …)", "[Remastered]", " - 2011 Remaster", " - Radio Edit", etc.
+const geniusTitle = s => String(s || '')
+  .replace(/\s*[\(\[][^\)\]]*[\)\]]/g, '')
+  .replace(/\s+[-–—]\s+.*$/, '')
+  .replace(/\s+(feat|ft)\.?\s.*$/i, '')
+  .trim() || String(s || '').trim();
+const geniusWords = s => norm(s).split(' ').filter(Boolean);
+// How close two titles are, 0…1 (same words in any order = 1)
+function titleScore(a, b) {
+  const na = norm(a), nb = norm(b);
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  const A = geniusWords(a), B = new Set(geniusWords(b));
+  const common = A.filter(x => B.has(x)).length;
+  const sc = (2 * common) / (A.length + B.size);
+  return (na.startsWith(nb + ' ') || nb.startsWith(na + ' ')) ? Math.max(sc, 0.75) : sc;
+}
+async function geniusFetch(url) {
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const tm = setTimeout(() => ctl?.abort(), 9000);
+  try { const r = await fetch(url, ctl ? { signal: ctl.signal } : {}); if (!r.ok) throw new Error('genius ' + r.status); return await r.json(); }
+  finally { clearTimeout(tm); }
+}
+// Picks the right song from Genius search results: the artist must match AND the title must be close.
+// (It used to fall back to any song by the artist, which showed the wrong lyrics.)
+function geniusPick(t, list) {
+  const title = geniusTitle(t.title);
+  const artists = [...new Set([t.artist, ...(t.artists || []), mainArtist(t.artist)].map(a => norm(a)).filter(Boolean))];
+  let best = null, bestSc = 0;
+  for (const r of list || []) {
+    if (!r || !r.id || !r.url) continue;
+    const pa = norm(r.primary_artist?.name || r.artist_names || '');
+    const all = ' ' + norm(`${r.artist_names || ''} ${r.primary_artist?.name || ''} ${(r.featured_artists || []).map(a => a.name).join(' ')}`) + ' ';
+    // Genius's own translation / romanization pages ("Genius English Translations") are never the song we want
+    if (/^genius( |$)/.test(pa) && !artists.some(a => /^genius/.test(a))) continue;
+    const artistOk = artists.some(a => pa === a || all.includes(' ' + a + ' ') || (pa.length > 2 && (pa.includes(a) || a.includes(pa))));
+    if (!artistOk) continue;
+    const sc = Math.max(titleScore(title, r.title), titleScore(title, geniusTitle(r.title)), titleScore(title, r.title_with_featured || ''));
+    if (sc > bestSc) { best = r; bestSc = sc; }
+  }
+  return bestSc >= 0.6 ? { id: best.id, url: best.url } : null;
+}
+// Returns { id, url } for the right song, null when Genius answered but has no match, or throws when
+// Genius couldn't be reached at all (so a bad connection isn't remembered as "no lyrics").
 async function geniusFind(t) {
-  const q = `${t.artist} ${t.title.replace(/\s*[\(\[].*?[\)\]]/g, '')}`;
+  const title = geniusTitle(t.title);
+  const q = `${mainArtist(t.artist)} ${title}`;
+  const songs = j => j.response.sections.flatMap(s => s.hits || []).filter(h => !h.type || h.type === 'song').map(h => h.result);
   const tries = [];
-  if (settings.geniusToken) tries.push(async () => (await (await fetch(`https://api.genius.com/search?q=${encodeURIComponent(q)}&access_token=${encodeURIComponent(settings.geniusToken)}`)).json()).response.hits.map(h => h.result));
-  tries.push(async () => (await (await fetch(`https://genius.com/api/search/song?per_page=5&q=${encodeURIComponent(q)}`)).json()).response.sections.flatMap(s => s.hits).map(h => h.result));
+  if (settings.geniusToken) tries.push(async () => (await geniusFetch(`https://api.genius.com/search?q=${encodeURIComponent(q)}&access_token=${encodeURIComponent(settings.geniusToken)}`)).response.hits.map(h => h.result));
+  tries.push(async () => songs(await geniusFetch(`https://genius.com/api/search/song?per_page=10&q=${encodeURIComponent(q)}`)));
+  // last try: the title alone (helps when Genius spells the artist differently) — the artist still has to match
+  tries.push(async () => songs(await geniusFetch(`https://genius.com/api/search/song?per_page=20&q=${encodeURIComponent(title)}`)));
+  let answered = false;
   for (const go of tries) {
     try {
-      const res = (await go()).filter(Boolean);
-      const na = norm(mainArtist(t.artist)), nt = norm(t.title.replace(/\s*[\(\[].*?[\)\]]/g, ''));
-      const hit = res.find(r => norm(r.primary_artist?.name).includes(na) && norm(r.title).includes(nt))
-        || res.find(r => norm(r.primary_artist?.name).includes(na) || norm(r.full_title || '').includes(na)) || null;
-      if (hit) return { id: hit.id, url: hit.url };
-      if (res.length) return null;
+      const list = await go();
+      answered = true;
+      const hit = geniusPick(t, list);
+      if (hit) return hit;
     } catch { }
   }
+  if (!answered) throw new Error('Genius unreachable');
   return null;
 }
 async function showLyrics(t) {
@@ -4042,8 +4103,10 @@ async function showLyrics(t) {
   el.dataset.tid = t.id;
   const searchUrl = `https://genius.com/search?q=${encodeURIComponent(`${t.artist} ${t.title}`)}`;
   el.innerHTML = `<div class="lyr-head"><h3>Lyrics</h3><span class="muted tiny">from Genius</span></div>${loader('Finding lyrics…', 'sm')}`;
-  if (!lyricsCache.has(t.id)) lyricsCache.set(t.id, navigator.onLine ? geniusFind(t) : Promise.resolve(null));
-  const g = await lyricsCache.get(t.id);
+  if (!lyricsCache.has(t.id) && navigator.onLine) lyricsCache.set(t.id, geniusFind(t));
+  let g = null;
+  // couldn't reach Genius: forget it, so opening lyrics again tries again instead of remembering "no lyrics"
+  if (lyricsCache.has(t.id)) { try { g = await lyricsCache.get(t.id); } catch { lyricsCache.delete(t.id); } }
   if (el.dataset.tid !== t.id) return;
   if (g?.id) {
     const doc = `<!doctype html><html><head><meta charset="utf-8"><base target="_blank"><style>html,body{margin:0;background:#fff;font-family:system-ui,sans-serif}body{padding:4px}</style></head><body>
@@ -4073,7 +4136,12 @@ function placeDock() {
   const slot = document.body.classList.contains('np-open') ? $('#np-slot') : null;
   if (slot) {
     const r = slot.getBoundingClientRect();
-    const st = dock.style, L = (r.left + scrollX) + 'px', T = (r.top + scrollY) + 'px', W = r.width + 'px', H = r.height + 'px'; // exact, so the video sits flush in its frame
+    if (!r.width || !r.height) return; // layout not ready yet (e.g. mid-rotation) — the next placement fixes it
+    // Never wider than the screen: right after turning the phone (Brave especially) the slot can still report its
+    // landscape size for a moment; a video that wide would cover the page and push it sideways.
+    const vw = document.documentElement.clientWidth || innerWidth;
+    const w = Math.min(r.width, Math.max(0, vw - Math.max(0, r.left))), h = r.height * (w / r.width);
+    const st = dock.style, L = (r.left + scrollX) + 'px', T = (r.top + scrollY) + 'px', W = w + 'px', H = h + 'px'; // exact, so the video sits flush in its frame
     if (st.left !== L || st.top !== T || st.width !== W || st.height !== H) Object.assign(st, { left: L, top: T, width: W, height: H, right: 'auto', bottom: 'auto' });
     dock.classList.add('in-np');
   } else if (dock.classList.contains('in-np') || dock.hasAttribute('style')) {

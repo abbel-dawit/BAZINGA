@@ -78,16 +78,16 @@ export const icon = (n, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24"
 // One accent colour drives the whole app: buttons, glows, the logo bolt, the app icon and the wordmark shadow.
 // The choice is mirrored to localStorage so index.html can paint the splash screen in it before the app loads.
 export const THEMES = [
-  ['volt', 'Volt', [255, 214, 10]],
+  ['green', 'Green', [82, 255, 46]], ['volt', 'Volt', [255, 214, 10]],
   ['mint', 'Mint', [16, 185, 129]], ['violet', 'Violet', [139, 61, 255]], ['indigo', 'Indigo', [99, 102, 241]],
   ['ocean', 'Ocean', [47, 128, 255]], ['cyan', 'Cyan', [6, 182, 212]], ['gold', 'Gold', [245, 180, 0]],
   ['sunset', 'Sunset', [255, 106, 43]], ['rose', 'Rose', [236, 72, 153]], ['crimson', 'Crimson', [239, 68, 68]]
 ];
-let themeName = 'volt';
+let themeName = 'green';
 try { const t = localStorage.getItem('bz_theme'); if (THEMES.some(x => x[0] === t)) themeName = t; } catch { }
 export const currentTheme = () => themeName;
-// Path of a logo/app icon in the current colour (the original yellow files are the "volt" set)
-export const logoSrc = (n = 'icon-192', name = themeName) => name === 'volt' ? `icons/${n}.png` : `icons/theme/${name}-${n}.png`;
+// Path of a logo/app icon in the current colour (the files in icons/ are the default "green" set)
+export const logoSrc = (n = 'icon-192', name = themeName) => name === 'green' ? `icons/${n}.png` : `icons/theme/${name}-${n}.png`;
 function hsl([r, g, b]) {
   r /= 255; g /= 255; b /= 255;
   const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
@@ -104,13 +104,13 @@ function rgbOf([h, s, l]) {
 export function themeVars(name) {
   const rgb = (THEMES.find(t => t[0] === name) || THEMES[0])[2];
   const [h, s, l] = hsl(rgb);
-  const two = name === 'volt' ? [255, 149, 0] : rgbOf([(h - 18 + 360) % 360, Math.min(1, s * 1.05), l * 0.82]);
+  const two = name === 'volt' ? [255, 149, 0] : name === 'green' ? [20, 170, 60] : rgbOf([(h - 18 + 360) % 360, Math.min(1, s * 1.05), l * 0.82]);
   const hi = rgbOf([h, s, Math.min(0.85, l + 0.12)]);
   const hex = c => '#' + c.map(v => v.toString(16).padStart(2, '0')).join('');
   return { '--volt': hex(rgb), '--volt-rgb': rgb.join(' '), '--volt-2': hex(two), '--volt-2-rgb': two.join(' '), '--volt-hi': hex(hi) };
 }
 export function applyTheme(name) {
-  if (!THEMES.some(t => t[0] === name)) name = 'volt';
+  if (!THEMES.some(t => t[0] === name)) name = 'green';
   themeName = name;
   const vars = themeVars(name);
   try { localStorage.setItem('bz_theme', name); localStorage.setItem('bz_theme_vars', JSON.stringify(vars)); } catch { }

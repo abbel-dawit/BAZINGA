@@ -313,7 +313,7 @@ async function ytError(code) {
   // 101/150 = embedding disabled by owner; try the other version, then re-search once
   const c = await db.get('ytcache', t.id) || {};
   const other = P.mode === 'video' ? 'audio' : 'video';
-  if (c[other] && c[other] !== P.ytId) { toast('That upload can\'t be embedded — using the ' + other + ' version'); return startYT(c[other]); }
+  if (c[other] && c[other] !== P.ytId) { toast('Can\'t embed — switched to ' + other); return startYT(c[other]); }
   if (!ytRetried) {
     ytRetried = true;
     try { const n = await yt.findForTrack(t, { force: true }); const id = n[P.mode] || n[other]; if (id && id !== P.ytId) return startYT(id); } catch { }

@@ -58,7 +58,7 @@ try:
     (ROOT / 'privacy.html').write_text(f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>BAZINGA! - Privacy Policy & Terms</title><link rel="icon" href="favicon.ico"><style>
 body{{margin:0;background:#0c0c0e;color:#f5f2e8;font:16px/1.6 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}}main{{max-width:760px;margin:0 auto;padding:32px 20px 60px}}
-a{{color:#ffd60a}}h1{{font-size:34px;margin:12px 0}}h3{{margin-top:32px;font-size:22px}}h4{{margin:22px 0 4px}}p,li{{color:#d6d2c7}}.tiny{{font-size:13px}}.muted{{color:#9b988f}}
+a{{color:#52ff2e}}h1{{font-size:34px;margin:12px 0}}h3{{margin-top:32px;font-size:22px}}h4{{margin:22px 0 4px}}p,li{{color:#d6d2c7}}.tiny{{font-size:13px}}.muted{{color:#9b988f}}
 .top{{display:flex;align-items:center;gap:10px;text-decoration:none;color:#f5f2e8;font-weight:800;font-style:italic;font-size:22px}}.top img{{width:34px}}</style></head>
 <body><main><a class="top" href="./"><img src="icons/icon-192.png" alt="">BAZINGA!</a><h1>Privacy Policy &amp; Terms of Use</h1>{legal}
 <p class="tiny muted">© 2026 Abbel Dawit · <a href="./">Open BAZINGA!</a></p></main></body></html>""")

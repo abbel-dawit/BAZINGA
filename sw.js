@@ -1,5 +1,5 @@
 // BAZINGA service worker — makes the app open and run with no internet.
-const VERSION = 'bazinga-v53-free';
+const VERSION = 'bazinga-v54-free';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'manifest.webmanifest', 'favicon.ico',
   'js/bazinga.js',
@@ -18,11 +18,11 @@ self.addEventListener('activate', e => {
 // keep the same addresses, and are answered here with that colour's versions, so an installed app picks
 // the new icon up the next time the phone checks for updates (Android/Chrome), and "Add to Home Screen"
 // always uses your colour.
-const THEMES = ['mint', 'violet', 'indigo', 'ocean', 'cyan', 'gold', 'sunset', 'rose', 'crimson'];
+const THEMES = ['volt', 'mint', 'violet', 'indigo', 'ocean', 'cyan', 'gold', 'sunset', 'rose', 'crimson'];
 let themeNow = null;
 async function theme() {
   if (themeNow) return themeNow;
-  try { const r = await (await caches.open('bz-meta')).match('theme'); themeNow = r ? (await r.text()) : 'volt'; } catch { themeNow = 'volt'; }
+  try { const r = await (await caches.open('bz-meta')).match('theme'); themeNow = r ? (await r.text()) : 'green'; } catch { themeNow = 'green'; }
   return themeNow;
 }
 self.addEventListener('message', e => {
